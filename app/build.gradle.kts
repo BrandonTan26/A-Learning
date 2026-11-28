@@ -17,7 +17,22 @@ android {
         versionName = "BT-V.2.${buildNum} ULTIMATE"
     }
 
+    signingConfigs {
+        getByName("debug") {
+            val ks = rootProject.file("bt-permanent.keystore")
+            if (ks.exists()) {
+                storeFile = ks
+                storePassword = "android"
+                keyAlias = "androiddebugkey"
+                keyPassword = "android"
+            }
+        }
+    }
+
     buildTypes {
+        getByName("debug") {
+            signingConfig = signingConfigs.getByName("debug")
+        }
         release {
             isMinifyEnabled = false
         }
