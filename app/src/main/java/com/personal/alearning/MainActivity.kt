@@ -122,11 +122,14 @@ class PrefsManager(context: Context) {
         set(v) = prefs.edit().putBoolean("bgm_enabled", v).apply()
 
     var geminiApiKey: String
-        get() = prefs.getString("gemini_api_key", "") ?: ""
+        get() {
+            val saved = prefs.getString("gemini_api_key", "") ?: ""
+            return if (saved.isNotBlank()) saved else BuildConfig.DEFAULT_GEMINI_KEY
+        }
         set(v) = prefs.edit().putString("gemini_api_key", v.trim()).apply()
 
     var geminiVerified: Boolean
-        get() = prefs.getBoolean("gemini_verified", false)
+        get() = prefs.getBoolean("gemini_verified", BuildConfig.DEFAULT_GEMINI_KEY.isNotBlank())
         set(v) = prefs.edit().putBoolean("gemini_verified", v).apply()
 
     var geminiActiveModel: String
@@ -185,7 +188,7 @@ class BgmManager(private val context: Context) {
     }
 }
 
-// ==================== SMART TEXT MATCHER (100% PRIORITAS BANK KISI-KISI) ====================
+// ==================== SMART TEXT MATCHER ====================
 object TextMatcher {
     private val nonAlphaNum = Regex("[^a-z0-9\\s]")
     private val multiSpace = Regex("\\s+")
@@ -241,9 +244,7 @@ object TextMatcher {
         val wordScore = if (setA.isNotEmpty() && setB.isNotEmpty()) {
             val inter = setA.intersect(setB).size.toDouble()
             val union = setA.union(setB).size.toDouble()
-            val jaccard = inter / union
-            val containment = inter / minOf(setA.size, setB.size).toDouble()
-            (jaccard * 0.45) + (containment * 0.55)
+            (inter / union) * 0.45 + (inter / minOf(setA.size, setB.size).toDouble()) * 0.55
         } else 0.0
 
         val bgA = bigrams(na)
@@ -311,7 +312,7 @@ object TextMatcher {
     }
 }
 
-// ==================== UNLIMITED SQLITE + FTS4 DB ====================
+// ==================== SQLITE + FTS4 DB ====================
 class DatabaseHelper(context: Context) : SQLiteOpenHelper(context, "alearning_unlimited_v1.db", null, 1) {
 
     override fun onCreate(db: SQLiteDatabase) {
@@ -430,16 +431,6 @@ class DatabaseHelper(context: Context) : SQLiteOpenHelper(context, "alearning_un
         if (results.size < 20 && tokens.size >= 4) runFts("${tokens[2]}* AND ${tokens[3]}*", 80)
         if (results.size < 60) runFts(tokens.take(6).joinToString(" OR ") { "$it*" }, 150)
         return results
-    }
-
-    fun getAllQaEntries(): List<QaEntry> {
-        val list = ArrayList<QaEntry>()
-        readableDatabase.rawQuery("SELECT id, source_file, question, answer, norm_question FROM qa_entries", null).use { c ->
-            while (c.moveToNext()) {
-                list.add(QaEntry(c.getLong(0), c.getString(1), c.getString(2), c.getString(3), c.getString(4)))
-            }
-        }
-        return list
     }
 
     fun upsertNik(nik: String, password: String) {
@@ -945,7 +936,7 @@ object GeminiHelper {
     }
 }
 
-// ==================== MOODLE JS (FIXED AUTO-CLICK + AUTO-NEXT + NO MOUSEDOWN BLOCK) ====================
+// ==================== MOODLE JS ====================
 object MoodleJs {
     const val BASE = """
         (function() {
@@ -1000,7 +991,7 @@ object MoodleJs {
                                   row.querySelector('[data-region="answer-label"]') ||
                                   row.querySelector('label'))) || row;
                     var lblText = labelEl ? (labelEl.innerText || labelEl.textContent || '').trim() : '';
-                    lblText = lblText.replace(/\s*(✓|🤖|MATERI|DITEMUKAN BANK MODUL|JAWABAN AI|AI KOREKSI)[^\n]*$/i, '').trim();
+                    lblText = lblText.replace(/\s*(✓|🤖|MATERI|BANK MODUL|DITEMUKAN BANK MODUL|JAWABAN AI|AI KOREKSI)[^\n]*$/i, '').trim();
                     opts.push({ inputId: inputEl.id, labelText: lblText, isChecked: !!inputEl.checked });
                 });
                 if (qText && opts.length > 0) {
@@ -1023,9 +1014,7 @@ object MoodleJs {
                 var inp = document.getElementById('$id');
                 if (!inp) return false;
                 try { inp.scrollIntoView({ behavior: 'auto', block: 'center' }); } catch(e) {}
-                if (!inp.checked) {
-                    inp.click();
-                }
+                if (!inp.checked) inp.click();
                 inp.checked = true;
                 inp.dispatchEvent(new Event('input', { bubbles: true }));
                 inp.dispatchEvent(new Event('change', { bubbles: true }));
@@ -1167,9 +1156,7 @@ class MainActivity : AppCompatActivity() {
         try {
             dbFile.parentFile?.mkdirs()
             assets.open("prebuilt_alearning.db").use { input ->
-                FileOutputStream(dbFile).use { output ->
-                    input.copyTo(output)
-                }
+                FileOutputStream(dbFile).use { output -> input.copyTo(output) }
             }
             val manifestText = assets.open("prebuilt_manifest.json").bufferedReader().use { it.readText() }
             val arr = JSONArray(manifestText)
@@ -1199,6 +1186,7 @@ class MainActivity : AppCompatActivity() {
         lifecycleScope.launch(Dispatchers.IO) {
             loadBuiltInKisiKisiSync()
             syncKisiKisiFromGithubInternal(manualTrigger = false)
+            checkAppUpdateOnStartup()
         }
 
         etUrl.setText(prefs.lastUrl)
@@ -1220,7 +1208,43 @@ class MainActivity : AppCompatActivity() {
         super.onDestroy()
     }
 
-    // ==================== IN-APP APK UPDATE CHECKER & INSTALLER ====================
+    // ==================== AUTO UPDATE CHECKER & POPUP ====================
+    private suspend fun checkAppUpdateOnStartup() {
+        val rel = fetchLatestRelease() ?: return
+        if (rel.buildNumber <= getAppVersionCode()) return
+        withContext(Dispatchers.Main) {
+            if (isFinishing || isDestroyed) return@withContext
+            val box = LinearLayout(this@MainActivity).apply {
+                orientation = LinearLayout.VERTICAL
+                setPadding(dp(20), dp(16), dp(20), dp(10))
+            }
+            val tvInfo = TextView(this@MainActivity).apply {
+                text = "Versi baru ${rel.versionTitle} tersedia!\n(${getAppVersionName()} → ${rel.versionTitle})"
+                textSize = 13f
+            }
+            box.addView(tvInfo)
+
+            val needPerm = Build.VERSION.SDK_INT >= Build.VERSION_CODES.O && !packageManager.canRequestPackageInstalls()
+            val dlg = AlertDialog.Builder(this@MainActivity)
+                .setTitle("🚀 Pembaruan Tersedia")
+                .setView(box)
+                .setNegativeButton("Nanti", null)
+                .setPositiveButton(if (needPerm) "Buka Izin Instalasi" else "Update & Install", null)
+                .create()
+            dlg.show()
+            dlg.getButton(AlertDialog.BUTTON_POSITIVE).setOnClickListener { btn ->
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O && !packageManager.canRequestPackageInstalls()) {
+                    try {
+                        startActivity(Intent(Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES, Uri.parse("package:$packageName")))
+                    } catch (_: Exception) {}
+                } else {
+                    btn.isEnabled = false
+                    downloadAndInstallApk(rel) { st -> tvInfo.text = st }
+                }
+            }
+        }
+    }
+
     private fun fetchLatestRelease(): AppReleaseInfo? {
         return try {
             val client = OkHttpClient.Builder()
@@ -1702,7 +1726,7 @@ class MainActivity : AppCompatActivity() {
                                 waitingForNextPage = false
                                 nextPageTriggerJob?.cancel()
                                 nextPageTriggerJob = lifecycleScope.launch {
-                                    delay(500)
+                                    delay(450)
                                     if (isScanning && !isCycleRunning) {
                                         runQuizScanCycle()
                                     }
@@ -1809,7 +1833,7 @@ class MainActivity : AppCompatActivity() {
         else Toast.makeText(this, reason, Toast.LENGTH_SHORT).show()
     }
 
-    // ==================== 100% PRIORITAS BANK KISI-KISI + AUTO-NEXT STABIL ====================
+    // ==================== TURBO FTS4 (ANTI-LAG, PRIORITAS BANK MODUL -> AI CADANGAN) ====================
     private fun runQuizScanCycle() {
         if (!isScanning || isCycleRunning) return
         isCycleRunning = true
@@ -1845,24 +1869,14 @@ class MainActivity : AppCompatActivity() {
                         return@launch
                     }
 
-                    var fullDbCache: List<QaEntry>? = null
-
                     for (q in questions) {
                         if (!isActive || !isScanning) break
 
                         withContext(Dispatchers.Main) {
-                            setStatus("BANK MODUL #${q.numberText}", "#DCFCE7", "#15803D", "Cari Bank Kisi-Kisi No.${q.numberText}... ($answered/${questions.size})")
+                            setStatus("BANK MODUL #${q.numberText}", "#DCFCE7", "#15803D", "Cari modul No.${q.numberText}... ($answered/${questions.size})")
                         }
                         val ftsCandidates = db.findTopCandidatesForQuestion(q.questionText)
-                        var materiMatch = TextMatcher.findBestOptionMatch(q, ftsCandidates)
-
-                        if (materiMatch == null || materiMatch.confidence < 78) {
-                            if (fullDbCache == null) fullDbCache = db.getAllQaEntries()
-                            val fullMatch = TextMatcher.findBestOptionMatch(q, fullDbCache!!)
-                            if (fullMatch != null && (materiMatch == null || fullMatch.confidence > materiMatch.confidence)) {
-                                materiMatch = fullMatch
-                            }
-                        }
+                        val materiMatch = TextMatcher.findBestOptionMatch(q, ftsCandidates)
 
                         var finalOption: ExtractedQuizOption? = null
                         var finalBadge = ""
@@ -1872,7 +1886,7 @@ class MainActivity : AppCompatActivity() {
 
                         if (materiMatch != null) {
                             finalOption = materiMatch.option
-                            finalBadge = "✓ ${materiMatch.confidence}% • DITEMUKAN BANK MODUL"
+                            finalBadge = "✓ ${materiMatch.confidence}% • BANK MODUL"
                             isAiBadge = false
                             histType = "BANK MODUL"
                             histConf = materiMatch.confidence
@@ -1897,7 +1911,7 @@ class MainActivity : AppCompatActivity() {
                                 webView.evaluateJavascript(MoodleJs.clickOpt(finalOption.inputId, finalBadge, isAiBadge), null)
                             }
                         }
-                        delay(80)
+                        delay(40)
                     }
 
                     withContext(Dispatchers.Main) {
@@ -1906,7 +1920,7 @@ class MainActivity : AppCompatActivity() {
                         if (!isScanning) return@withContext
                         if (prefs.autoPilotEnabled) {
                             setStatus("NEXT ($answered/${questions.size})", "#DCFCE7", "#15803D", "Pindah halaman berikutnya...")
-                            delay(350)
+                            delay(300)
                             if (!isScanning) return@withContext
                             waitingForNextPage = true
                             webView.evaluateJavascript(MoodleJs.CLICK_NEXT_SAFE) { res ->
@@ -2038,15 +2052,15 @@ class MainActivity : AppCompatActivity() {
         }
         val tvAiStatus = TextView(this).apply {
             textSize = 12f; setTypeface(null, Typeface.BOLD)
-            text = if (prefs.geminiVerified && prefs.geminiApiKey.isNotBlank()) "✅ STATUS GEMINI: AKTIF (${prefs.geminiActiveModel})"
+            text = if (prefs.geminiVerified && prefs.geminiApiKey.isNotBlank()) "✅ STATUS GEMINI: AKTIF (${prefs.geminiActiveModel.ifBlank { "Tertanam" }})"
             else if (prefs.geminiApiKey.isNotBlank()) "⏳ STATUS GEMINI: API Key tersimpan (klik Tes untuk cek)"
             else "❌ STATUS GEMINI: BELUM AKTIF (masukkan API Key)"
             setTextColor(Color.parseColor(if (prefs.geminiVerified) "#15803D" else "#1E3A8A"))
         }
         val swAi = SwitchCompat(this).apply { text = "AI Cadangan (Hanya jika tidak ada di Kisi-Kisi)"; isChecked = prefs.aiCorrectionEnabled }
         val etKey = EditText(this).apply {
-            hint = "Tempel Gemini API Key (AQ... / AIza...)"
-            setText(prefs.geminiApiKey)
+            hint = if (BuildConfig.DEFAULT_GEMINI_KEY.isNotBlank()) "Kosongkan untuk pakai AI bawaan" else "Tempel Gemini API Key"
+            setText(if (prefs.geminiApiKey == BuildConfig.DEFAULT_GEMINI_KEY) "" else prefs.geminiApiKey)
             inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_PASSWORD
         }
         val btnTestAi = Button(this).apply {
@@ -2054,12 +2068,13 @@ class MainActivity : AppCompatActivity() {
             setTextColor(Color.WHITE)
             background = gradBg("#2563EB", "#4F46E5", 10)
             setOnClickListener {
-                val key = etKey.text.toString().trim()
-                prefs.geminiApiKey = key
+                val typed = etKey.text.toString().trim()
+                val keyToTest = typed.ifBlank { BuildConfig.DEFAULT_GEMINI_KEY }
+                if (typed.isNotBlank()) prefs.geminiApiKey = typed
                 text = "⏳ Mengecek koneksi Gemini..."
                 tvAiStatus.text = "⏳ Menghubungi server Google Gemini..."
                 lifecycleScope.launch(Dispatchers.IO) {
-                    val res = GeminiHelper.testKey(key)
+                    val res = GeminiHelper.testKey(keyToTest)
                     prefs.geminiVerified = res.ok
                     prefs.geminiActiveModel = res.model
                     withContext(Dispatchers.Main) {
@@ -2122,8 +2137,10 @@ class MainActivity : AppCompatActivity() {
                 prefs.finishAlarmEnabled = swAlarm.isChecked
                 prefs.bgmEnabled = swBgm.isChecked
                 val newKey = etKey.text.toString().trim()
-                if (newKey != prefs.geminiApiKey) prefs.geminiVerified = false
-                prefs.geminiApiKey = newKey
+                if (newKey.isNotBlank()) {
+                    if (newKey != prefs.geminiApiKey) prefs.geminiVerified = false
+                    prefs.geminiApiKey = newKey
+                }
                 switchAutoQuick.isChecked = prefs.autoPilotEnabled
                 refreshCounters()
                 Toast.makeText(this, "Pengaturan disimpan!", Toast.LENGTH_SHORT).show()
