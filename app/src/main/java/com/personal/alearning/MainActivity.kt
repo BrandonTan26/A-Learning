@@ -10,6 +10,7 @@ import android.graphics.Color
 import android.graphics.Typeface
 import android.graphics.drawable.GradientDrawable
 import android.media.AudioManager
+import android.media.MediaPlayer
 import android.media.RingtoneManager
 import android.media.ToneGenerator
 import android.net.Uri
@@ -104,6 +105,10 @@ class PrefsManager(context: Context) {
         get() = prefs.getBoolean("finish_alarm", true)
         set(v) = prefs.edit().putBoolean("finish_alarm", v).apply()
 
+    var bgmEnabled: Boolean
+        get() = prefs.getBoolean("bgm_enabled", true)
+        set(v) = prefs.edit().putBoolean("bgm_enabled", v).apply()
+
     var geminiApiKey: String
         get() = prefs.getString("gemini_api_key", "") ?: ""
         set(v) = prefs.edit().putString("gemini_api_key", v.trim()).apply()
@@ -119,9 +124,54 @@ class PrefsManager(context: Context) {
     var lastUrl: String
         get() = prefs.getString("last_url", "https://alfalearning.sat.co.id/") ?: "https://alfalearning.sat.co.id/"
         set(v) = prefs.edit().putString("last_url", v).apply()
+
+    var importedBuiltInFiles: Set<String>
+        get() = prefs.getStringSet("imported_builtin_files", emptySet())?.toSet() ?: emptySet()
+        set(v) = prefs.edit().putStringSet("imported_builtin_files", v).apply()
 }
 
-// ==================== SMART TEXT MATCHER (HYBRID SIMILARITY + PERSENTASE) ====================
+// ==================== BGM MANAGER (LAGU BAWAAN DARI GITHUB ASSETS) ====================
+class BgmManager(private val context: Context) {
+    private var mediaPlayer: MediaPlayer? = null
+
+    fun startIfEnabled(enabled: Boolean) {
+        if (!enabled) {
+            stop()
+            return
+        }
+        if (mediaPlayer?.isPlaying == true) return
+        try {
+            val afd = context.assets.openFd("bgm.mp3")
+            mediaPlayer?.release()
+            mediaPlayer = MediaPlayer().apply {
+                setDataSource(afd.fileDescriptor, afd.startOffset, afd.length)
+                afd.close()
+                isLooping = true
+                setVolume(0.45f, 0.45f)
+                prepare()
+                start()
+            }
+        } catch (_: Exception) {
+            // Aman jika file assets/bgm.mp3 belum diupload ke GitHub
+        }
+    }
+
+    fun pause() {
+        try {
+            if (mediaPlayer?.isPlaying == true) mediaPlayer?.pause()
+        } catch (_: Exception) {}
+    }
+
+    fun stop() {
+        try {
+            mediaPlayer?.stop()
+            mediaPlayer?.release()
+        } catch (_: Exception) {}
+        mediaPlayer = null
+    }
+}
+
+// ==================== SMART TEXT MATCHER (FAST & AKURAT) ====================
 object TextMatcher {
     private val nonAlphaNum = Regex("[^a-z0-9\\s]")
     private val multiSpace = Regex("\\s+")
@@ -318,12 +368,12 @@ class DatabaseHelper(context: Context) : SQLiteOpenHelper(context, "alearning_un
             } catch (_: Exception) {}
         }
 
-        if (tokens.size >= 3) runFts(tokens.take(3).joinToString(" AND ") { "$it*" }, 80)
-        if (results.size < 30 && tokens.size >= 2) runFts(tokens.take(2).joinToString(" AND ") { "$it*" }, 120)
-        if (results.size < 100) runFts(tokens.take(10).joinToString(" OR ") { "$it*" }, 300)
+        if (tokens.size >= 3) runFts(tokens.take(3).joinToString(" AND ") { "$it*" }, 60)
+        if (results.size < 25 && tokens.size >= 2) runFts(tokens.take(2).joinToString(" AND ") { "$it*" }, 100)
+        if (results.size < 80) runFts(tokens.take(8).joinToString(" OR ") { "$it*" }, 220)
         if (results.isEmpty()) {
             readableDatabase.rawQuery(
-                "SELECT id, source_file, question, answer, norm_question FROM qa_entries WHERE norm_question LIKE ? LIMIT 200",
+                "SELECT id, source_file, question, answer, norm_question FROM qa_entries WHERE norm_question LIKE ? LIMIT 150",
                 arrayOf("%${tokens.first()}%")
             ).use { c ->
                 while (c.moveToNext()) {
@@ -372,7 +422,7 @@ class DatabaseHelper(context: Context) : SQLiteOpenHelper(context, "alearning_un
     fun clearHistory() { writableDatabase.delete("quiz_history", null, null) }
 }
 
-// ==================== STREAMING FILE PARSER (SMART EXCEL + PDF + CSV + JSON + TXT) ====================
+// ==================== STREAMING FILE PARSER (SUPPORT UPLOAD HP & BUILT-IN GITHUB ASSETS) ====================
 object StreamingFileParser {
 
     fun getFileName(context: Context, uri: Uri): String {
@@ -386,14 +436,28 @@ object StreamingFileParser {
 
     fun parseAndStore(context: Context, uri: Uri, db: DatabaseHelper, onProgress: (String) -> Unit): Int {
         val fileName = getFileName(context, uri)
+        return parseFromProvider(context, fileName, { context.contentResolver.openInputStream(uri) }, db, onProgress)
+    }
+
+    fun parseFromAsset(context: Context, assetPath: String, displayName: String, db: DatabaseHelper, onProgress: (String) -> Unit): Int {
+        return parseFromProvider(context, displayName, { context.assets.open(assetPath) }, db, onProgress)
+    }
+
+    private fun parseFromProvider(
+        context: Context,
+        fileName: String,
+        openStream: () -> InputStream?,
+        db: DatabaseHelper,
+        onProgress: (String) -> Unit
+    ): Int {
         val lower = fileName.lowercase()
         onProgress("Membaca $fileName...")
         return when {
-            lower.endsWith(".xlsx") -> parseXlsx(context, uri, fileName, db, onProgress)
-            lower.endsWith(".csv") -> parseCsv(context, uri, fileName, db, onProgress)
-            lower.endsWith(".json") -> parseJson(context, uri, fileName, db, onProgress)
-            lower.endsWith(".pdf") -> parsePdf(context, uri, fileName, db, onProgress)
-            else -> parseText(context, uri, fileName, db, onProgress)
+            lower.endsWith(".xlsx") -> parseXlsx(openStream, fileName, db, onProgress)
+            lower.endsWith(".csv") -> parseCsv(openStream, fileName, db, onProgress)
+            lower.endsWith(".json") -> parseJson(openStream, fileName, db, onProgress)
+            lower.endsWith(".pdf") -> parsePdf(context, openStream, fileName, db, onProgress)
+            else -> parseText(openStream, fileName, db, onProgress)
         }
     }
 
@@ -460,9 +524,9 @@ object StreamingFileParser {
         }
     }
 
-    private fun parseXlsx(context: Context, uri: Uri, fileName: String, db: DatabaseHelper, onProgress: (String) -> Unit): Int {
+    private fun parseXlsx(openStream: () -> InputStream?, fileName: String, db: DatabaseHelper, onProgress: (String) -> Unit): Int {
         val shared = ArrayList<String>()
-        context.contentResolver.openInputStream(uri)?.use { s ->
+        openStream()?.use { s ->
             ZipInputStream(s).use { zis ->
                 var e = zis.nextEntry
                 while (e != null) {
@@ -473,7 +537,7 @@ object StreamingFileParser {
         }
         var total = 0
         val batch = ArrayList<QaEntry>(500)
-        context.contentResolver.openInputStream(uri)?.use { s ->
+        openStream()?.use { s ->
             ZipInputStream(s).use { zis ->
                 var e = zis.nextEntry
                 while (e != null) {
@@ -563,11 +627,11 @@ object StreamingFileParser {
         }
     }
 
-    private fun parseCsv(context: Context, uri: Uri, fileName: String, db: DatabaseHelper, onProgress: (String) -> Unit): Int {
+    private fun parseCsv(openStream: () -> InputStream?, fileName: String, db: DatabaseHelper, onProgress: (String) -> Unit): Int {
         var total = 0
         val batch = ArrayList<QaEntry>(500)
         val mapping = ColumnMapping()
-        context.contentResolver.openInputStream(uri)?.use { s ->
+        openStream()?.use { s ->
             BufferedReader(InputStreamReader(s, Charsets.UTF_8)).use { r ->
                 var line: String?
                 while (r.readLine().also { line = it } != null) {
@@ -588,8 +652,8 @@ object StreamingFileParser {
         return total
     }
 
-    private fun parseJson(context: Context, uri: Uri, fileName: String, db: DatabaseHelper, onProgress: (String) -> Unit): Int {
-        val text = context.contentResolver.openInputStream(uri)?.bufferedReader()?.use { it.readText() } ?: return 0
+    private fun parseJson(openStream: () -> InputStream?, fileName: String, db: DatabaseHelper, onProgress: (String) -> Unit): Int {
+        val text = openStream()?.bufferedReader()?.use { it.readText() } ?: return 0
         val arr = JSONArray(text)
         val batch = ArrayList<QaEntry>(500)
         var total = 0
@@ -606,10 +670,10 @@ object StreamingFileParser {
         return total
     }
 
-    private fun parsePdf(context: Context, uri: Uri, fileName: String, db: DatabaseHelper, onProgress: (String) -> Unit): Int {
+    private fun parsePdf(context: Context, openStream: () -> InputStream?, fileName: String, db: DatabaseHelper, onProgress: (String) -> Unit): Int {
         PDFBoxResourceLoader.init(context.applicationContext)
         var total = 0
-        context.contentResolver.openInputStream(uri)?.use { s ->
+        openStream()?.use { s ->
             PDDocument.load(s).use { doc ->
                 val stripper = PDFTextStripper()
                 val pages = doc.numberOfPages
@@ -628,11 +692,11 @@ object StreamingFileParser {
         return total
     }
 
-    private fun parseText(context: Context, uri: Uri, fileName: String, db: DatabaseHelper, onProgress: (String) -> Unit): Int {
+    private fun parseText(openStream: () -> InputStream?, fileName: String, db: DatabaseHelper, onProgress: (String) -> Unit): Int {
         val sb = StringBuilder()
         var total = 0
         val batch = ArrayList<QaEntry>(500)
-        context.contentResolver.openInputStream(uri)?.use { s ->
+        openStream()?.use { s ->
             BufferedReader(InputStreamReader(s, Charsets.UTF_8)).use { r ->
                 var line: String?
                 var count = 0
@@ -672,14 +736,16 @@ object StreamingFileParser {
     }
 }
 
-// ==================== GEMINI AI HELPER (VERIFIKASI & RISET MENDALAM) ====================
+// ==================== GEMINI AI HELPER (CEPAT + HEADER x-goog-api-key) ====================
 object GeminiHelper {
-    private val client = OkHttpClient.Builder().connectTimeout(20, TimeUnit.SECONDS).readTimeout(35, TimeUnit.SECONDS).build()
+    private val client = OkHttpClient.Builder()
+        .connectTimeout(7, TimeUnit.SECONDS)
+        .readTimeout(10, TimeUnit.SECONDS)
+        .build()
+
     private val defaultModels = listOf(
         "gemini-3.5-flash-lite",
         "gemini-3.8-flash",
-        "gemini-3.6-flash",
-        "gemini-3.1-flash-lite",
         "gemini-2.5-flash-lite",
         "gemini-2.5-flash"
     )
@@ -750,54 +816,48 @@ object GeminiHelper {
     fun verifyOrResearch(
         apiKey: String,
         question: ExtractedQuizQuestion,
-        materiMatch: TextMatcher.MatchResult?
+        materiMatch: TextMatcher.MatchResult?,
+        preferredModel: String = ""
     ): AiDecision? {
         val cleanKey = apiKey.trim().removeSurrounding("\"").removeSurrounding("'")
         if (cleanKey.isBlank() || question.options.isEmpty()) return null
-        val opts = question.options.mapIndexed { i, o -> "${i + 1}. ${o.labelText}" }.joinToString("\n")
+        if (cachedWorkingModel.isNullOrBlank() && preferredModel.isNotBlank()) {
+            cachedWorkingModel = preferredModel
+        }
 
+        val opts = question.options.mapIndexed { i, o -> "${i + 1}. ${o.labelText}" }.joinToString("\n")
         val prompt = if (materiMatch != null) {
             """
-            Kamu adalah verifikator ahli ujian operasional ritel Alfamart / Moodle.
-            Kandidat dari materi kisi-kisi lokal (${materiMatch.confidence}% cocok):
-            - Soal di materi: ${materiMatch.matchedEntry.question}
-            - Kunci di materi: ${materiMatch.matchedEntry.answer}
+            Verifikator ujian ritel Alfamart/Moodle.
+            Kandidat materi (${materiMatch.confidence}%): ${materiMatch.matchedEntry.answer}
+            Jika jawaban materi tepat pilih nomornya, jika salah pilih nomor opsi paling benar.
+            Balas HANYA: JAWABAN: <angka>
 
-            Tugasmu:
-            1. Verifikasi apakah kunci materi tersebut BENAR dan sesuai dengan pertanyaan & pilihan ganda di bawah.
-            2. Jika benar, pilih nomor opsi yang sesuai kunci materi. Jika kunci materi salah/tidak relevan dengan pertanyaan, lakukan analisis mendalam dan pilih nomor opsi yang paling benar.
-            Balas HANYA format: JAWABAN: <angka nomor pilihan> (contoh: JAWABAN: 2).
-
-            Pertanyaan Ujian:
-            ${question.questionText}
-
-            Pilihan Ganda:
+            Soal: ${question.questionText}
+            Opsi:
             $opts
             """.trimIndent()
         } else {
             """
-            Kamu adalah peneliti ahli operasional ritel Alfamart, SOP toko, K3/SMK3, manajemen aset, dan ujian Moodle.
-            Soal ini tidak ditemukan di kisi-kisi lokal. Lakukan analisis dan riset menyeluruh terhadap setiap pilihan ganda sebelum menentukan jawaban yang paling akurat dan sesuai standar operasional.
-            Jangan menebak asal-asalan.
-            Di baris terakhir, wajib tulis persis format: JAWABAN: <angka nomor pilihan> (contoh: JAWABAN: 3).
+            Ahli SOP operasional ritel Alfamart, K3/SMK3, manajemen aset, dan Moodle.
+            Pilih SATU nomor jawaban paling tepat.
+            Balas HANYA: JAWABAN: <angka>
 
-            Pertanyaan Ujian:
-            ${question.questionText}
-
-            Pilihan Ganda:
+            Soal: ${question.questionText}
+            Opsi:
             $opts
             """.trimIndent()
         }
 
         val payload = JSONObject().apply {
             put("contents", JSONArray().put(JSONObject().put("parts", JSONArray().put(JSONObject().put("text", prompt)))))
-            put("generationConfig", JSONObject().put("temperature", 0.1).put("maxOutputTokens", 256))
+            put("generationConfig", JSONObject().put("temperature", 0.1).put("maxOutputTokens", 24))
         }
 
         val tryOrder = buildList {
             cachedWorkingModel?.let { add(it) }
             addAll(defaultModels)
-        }.distinct()
+        }.distinct().take(2)
 
         for (model in tryOrder) {
             val req = Request.Builder()
@@ -807,6 +867,10 @@ object GeminiHelper {
                 .build()
             try {
                 client.newCall(req).execute().use { resp ->
+                    if (resp.code == 429) {
+                        Thread.sleep(1200)
+                        return@use
+                    }
                     if (!resp.isSuccessful) return@use
                     cachedWorkingModel = model
                     val body = resp.body?.string() ?: return@use
@@ -827,7 +891,7 @@ object GeminiHelper {
     }
 }
 
-// ==================== MOODLE JS (BADGE DI SAMPING KANAN + AUTO-NEXT AMAN) ====================
+// ==================== MOODLE JS (SUPER CEPAT + BADGE KANAN + STOP SEBELUM FINISH) ====================
 object MoodleJs {
     const val BASE = """
         (function() {
@@ -897,7 +961,7 @@ object MoodleJs {
             (function() {
                 var inp = document.getElementById('$id');
                 if (!inp) return false;
-                try { inp.scrollIntoView({ behavior: 'smooth', block: 'center' }); } catch(e) {}
+                try { inp.scrollIntoView({ behavior: 'auto', block: 'center' }); } catch(e) {}
                 inp.checked = true;
                 inp.click();
                 inp.dispatchEvent(new Event('input', { bubbles: true }));
@@ -965,11 +1029,13 @@ class MainActivity : AppCompatActivity() {
 
     private lateinit var prefs: PrefsManager
     private lateinit var db: DatabaseHelper
+    private lateinit var bgm: BgmManager
 
     private lateinit var topBar: LinearLayout
     private lateinit var bottomPanel: LinearLayout
     private lateinit var etUrl: EditText
     private lateinit var btnTheme: TextView
+    private lateinit var btnBgmQuick: TextView
     private lateinit var progressBar: ProgressBar
     private lateinit var webView: WebView
     private lateinit var tvStatusBadge: TextView
@@ -1005,12 +1071,73 @@ class MainActivity : AppCompatActivity() {
         super.onCreate(savedInstanceState)
         prefs = PrefsManager(this)
         db = DatabaseHelper(this)
+        bgm = BgmManager(this)
+
         buildMainUi()
         applyTheme()
         setupWebView()
         refreshCounters()
+        loadBuiltInKisiKisiFromAssets()
+
         etUrl.setText(prefs.lastUrl)
         webView.loadUrl(prefs.lastUrl)
+    }
+
+    override fun onResume() {
+        super.onResume()
+        bgm.startIfEnabled(prefs.bgmEnabled)
+    }
+
+    override fun onPause() {
+        super.onPause()
+        bgm.pause()
+    }
+
+    override fun onDestroy() {
+        bgm.stop()
+        super.onDestroy()
+    }
+
+    private fun loadBuiltInKisiKisiFromAssets() {
+        lifecycleScope.launch(Dispatchers.IO) {
+            try {
+                val files = assets.list("kisi_kisi")?.toList() ?: emptyList()
+                if (files.isEmpty()) return@launch
+
+                val alreadyImported = prefs.importedBuiltInFiles.toMutableSet()
+                val newFiles = files.filter { name ->
+                    val lower = name.lowercase()
+                    name !in alreadyImported && (
+                        lower.endsWith(".xlsx") || lower.endsWith(".csv") ||
+                        lower.endsWith(".json") || lower.endsWith(".pdf") || lower.endsWith(".txt")
+                    )
+                }
+                if (newFiles.isEmpty()) return@launch
+
+                var totalAdded = 0
+                for (name in newFiles) {
+                    withContext(Dispatchers.Main) {
+                        setStatus("LOAD DB", "#DBEAFE", "#1D4ED8", "Memuat kisi-kisi bawaan: $name...")
+                    }
+                    try {
+                        totalAdded += StreamingFileParser.parseFromAsset(
+                            this@MainActivity,
+                            "kisi_kisi/$name",
+                            "[Bawaan] $name",
+                            db
+                        ) {}
+                        alreadyImported.add(name)
+                    } catch (_: Exception) {}
+                }
+                prefs.importedBuiltInFiles = alreadyImported
+                withContext(Dispatchers.Main) {
+                    refreshCounters()
+                    if (totalAdded > 0) {
+                        Toast.makeText(this@MainActivity, "✅ +$totalAdded soal kisi-kisi bawaan berhasil dimuat!", Toast.LENGTH_LONG).show()
+                    }
+                }
+            } catch (_: Exception) {}
+        }
     }
 
     private fun buildMainUi() {
@@ -1022,40 +1149,45 @@ class MainActivity : AppCompatActivity() {
         topBar = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
-            setPadding(dp(10), dp(10), dp(10), dp(10))
+            setPadding(dp(8), dp(10), dp(8), dp(10))
         }
         etUrl = EditText(this).apply {
-            layoutParams = LinearLayout.LayoutParams(0, dp(40), 1f)
+            layoutParams = LinearLayout.LayoutParams(0, dp(38), 1f)
             setSingleLine(true)
             imeOptions = EditorInfo.IME_ACTION_GO
             inputType = InputType.TYPE_TEXT_VARIATION_URI
-            textSize = 13f
+            textSize = 12f
             setTextColor(Color.WHITE)
             setHintTextColor(Color.parseColor("#94A3B8"))
             hint = "https://alfalearning.sat.co.id/"
-            setPadding(dp(12), 0, dp(12), 0)
+            setPadding(dp(10), 0, dp(10), 0)
             background = gradBg("#26FFFFFF", "#26FFFFFF", 12, "#4DFFFFFF")
             setOnEditorActionListener { _, actionId, _ ->
                 if (actionId == EditorInfo.IME_ACTION_GO) { navigateUrl(); true } else false
             }
         }
         fun topIconBtn(label: String, onClick: () -> Unit): TextView = TextView(this).apply {
-            layoutParams = LinearLayout.LayoutParams(dp(38), dp(38)).apply { marginStart = dp(6) }
-            gravity = Gravity.CENTER; text = label; textSize = 16f; setTextColor(Color.WHITE)
-            background = gradBg("#26FFFFFF", "#26FFFFFF", 12)
+            layoutParams = LinearLayout.LayoutParams(dp(34), dp(36)).apply { marginStart = dp(4) }
+            gravity = Gravity.CENTER; text = label; textSize = 15f; setTextColor(Color.WHITE)
+            background = gradBg("#26FFFFFF", "#26FFFFFF", 10)
             setOnClickListener { onClick() }
         }
         val btnReload = topIconBtn("↻") { webView.reload() }
+        btnBgmQuick = topIconBtn(if (prefs.bgmEnabled) "🎵" else "🔇") {
+            prefs.bgmEnabled = !prefs.bgmEnabled
+            btnBgmQuick.text = if (prefs.bgmEnabled) "🎵" else "🔇"
+            bgm.startIfEnabled(prefs.bgmEnabled)
+        }
         btnTheme = topIconBtn("🌙") { prefs.isDarkGradient = !prefs.isDarkGradient; applyTheme() }
         val btnSettings = topIconBtn("⚙") { showSettingsDialog() }
         val btnGo = TextView(this).apply {
-            layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, dp(38)).apply { marginStart = dp(6) }
-            gravity = Gravity.CENTER; text = "Buka"; textSize = 13f; setTypeface(null, Typeface.BOLD); setTextColor(Color.WHITE)
-            setPadding(dp(14), 0, dp(14), 0)
-            background = gradBg("#2563EB", "#4F46E5", 12)
+            layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, dp(36)).apply { marginStart = dp(4) }
+            gravity = Gravity.CENTER; text = "Buka"; textSize = 12f; setTypeface(null, Typeface.BOLD); setTextColor(Color.WHITE)
+            setPadding(dp(11), 0, dp(11), 0)
+            background = gradBg("#2563EB", "#4F46E5", 10)
             setOnClickListener { navigateUrl() }
         }
-        topBar.addView(etUrl); topBar.addView(btnReload); topBar.addView(btnTheme); topBar.addView(btnSettings); topBar.addView(btnGo)
+        topBar.addView(etUrl); topBar.addView(btnReload); topBar.addView(btnBgmQuick); topBar.addView(btnTheme); topBar.addView(btnSettings); topBar.addView(btnGo)
         root.addView(topBar)
 
         progressBar = ProgressBar(this, null, android.R.attr.progressBarStyleHorizontal).apply {
@@ -1302,7 +1434,7 @@ class MainActivity : AppCompatActivity() {
         else Toast.makeText(this, reason, Toast.LENGTH_SHORT).show()
     }
 
-    // ==================== 3-STEP SMART SCAN PIPELINE ====================
+    // ==================== TURBO SMART SCAN (MODUL VERIFIED DULU -> BARU AI) ====================
     private fun runQuizScanCycle() {
         scanJob?.cancel()
         setStatus("MEMBACA...", "#FEF3C7", "#B45309", "Membaca semua soal di halaman...")
@@ -1326,7 +1458,7 @@ class MainActivity : AppCompatActivity() {
                     if (!isActive || !isScanning) break
 
                     withContext(Dispatchers.Main) {
-                        setStatus("MATERI No.${q.numberText}", "#FEF3C7", "#B45309", "Step 1: Cari di materi... ($answered/${questions.size})")
+                        setStatus("MATERI No.${q.numberText}", "#FEF3C7", "#B45309", "Cek modul No.${q.numberText}... ($answered/${questions.size})")
                     }
                     val candidates = db.findTopCandidatesForQuestion(q.questionText)
                     val materiMatch = TextMatcher.findBestOptionMatch(q, candidates)
@@ -1337,19 +1469,24 @@ class MainActivity : AppCompatActivity() {
                     var histType = "MATERI"
                     var histConf = materiMatch?.confidence ?: 0
 
-                    if (materiMatch != null) {
+                    // 1. PRIORITAS UTAMA: Modul terverifikasi kuat -> LANGSUNG KLIK INSTAN!
+                    if (materiMatch != null && (materiMatch.confidence >= 80 || (materiMatch.questionScore >= 72 && materiMatch.answerScore >= 75))) {
+                        finalOption = materiMatch.option
+                        finalBadge = "✓ MATERI ${materiMatch.confidence}% • VALID"
+                        isAiBadge = false
+                    } else if (materiMatch != null) {
+                        // 2. Ada di modul tapi ragu (52% - 79%) -> Verifikasi cepat lewat AI
                         if (useAi) {
                             withContext(Dispatchers.Main) {
-                                setStatus("AI VERIF No.${q.numberText}", "#FEF3C7", "#B45309", "Step 2: AI verifikasi (${materiMatch.confidence}%)...")
+                                setStatus("VERIF No.${q.numberText}", "#FEF3C7", "#B45309", "Verifikasi AI (${materiMatch.confidence}%)...")
                             }
-                            val decision = GeminiHelper.verifyOrResearch(prefs.geminiApiKey, q, materiMatch)
+                            val decision = GeminiHelper.verifyOrResearch(prefs.geminiApiKey, q, materiMatch, prefs.geminiActiveModel)
                             if (decision != null) {
                                 finalOption = decision.option
                                 if (decision.verifiedFromMateri) {
                                     finalBadge = "✓ MATERI ${materiMatch.confidence}% • AI OK"
                                     isAiBadge = false
                                     histType = "MATERI+AI"
-                                    histConf = materiMatch.confidence
                                 } else {
                                     finalBadge = "🤖 AI KOREKSI"
                                     isAiBadge = true
@@ -1367,10 +1504,11 @@ class MainActivity : AppCompatActivity() {
                             isAiBadge = false
                         }
                     } else if (useAi) {
+                        // 3. Tidak ada di modul/database -> Baru dikerjakan AI!
                         withContext(Dispatchers.Main) {
-                            setStatus("AI RISET No.${q.numberText}", "#FFEDD5", "#C2410C", "Step 3: AI riset jawaban No.${q.numberText}...")
+                            setStatus("AI No.${q.numberText}", "#FFEDD5", "#C2410C", "AI jawab soal No.${q.numberText}...")
                         }
-                        val decision = GeminiHelper.verifyOrResearch(prefs.geminiApiKey, q, null)
+                        val decision = GeminiHelper.verifyOrResearch(prefs.geminiApiKey, q, null, prefs.geminiActiveModel)
                         if (decision != null) {
                             finalOption = decision.option
                             finalBadge = "🤖 JAWABAN AI"
@@ -1387,15 +1525,15 @@ class MainActivity : AppCompatActivity() {
                             webView.evaluateJavascript(MoodleJs.clickOpt(finalOption.inputId, finalBadge, isAiBadge), null)
                         }
                     }
-                    delay(350)
+                    delay(60)
                 }
 
                 withContext(Dispatchers.Main) {
                     refreshCounters()
                     if (!isScanning) return@withContext
                     if (prefs.autoPilotEnabled) {
-                        setStatus("SELESAI ($answered/${questions.size})", "#DCFCE7", "#15803D", "Cek halaman berikutnya...")
-                        delay(800)
+                        setStatus("SELESAI ($answered/${questions.size})", "#DCFCE7", "#15803D", "Lanjut halaman berikutnya...")
+                        delay(200)
                         if (!isScanning) return@withContext
                         webView.evaluateJavascript(MoodleJs.CLICK_NEXT_SAFE) { res ->
                             val cleanRes = res?.replace("\"", "")?.trim() ?: ""
@@ -1431,7 +1569,7 @@ class MainActivity : AppCompatActivity() {
         } catch (_: Exception) { emptyList() }
     }
 
-    // ==================== SETTINGS DIALOG (TES GEMINI DI PALING ATAS) ====================
+    // ==================== SETTINGS DIALOG ====================
     private fun showSettingsDialog() {
         val scroll = ScrollView(this)
         val box = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; setPadding(dp(16), dp(16), dp(16), dp(16)) }
@@ -1454,7 +1592,7 @@ class MainActivity : AppCompatActivity() {
         }
         val swAi = SwitchCompat(this).apply { text = "Aktifkan AI Verifikasi & Riset (Gemini)"; isChecked = prefs.aiCorrectionEnabled }
         val etKey = EditText(this).apply {
-            hint = "Tempel Gemini API Key (AIza...)"
+            hint = "Tempel Gemini API Key (AQ... / AIza...)"
             setText(prefs.geminiApiKey)
             inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_PASSWORD
         }
@@ -1487,7 +1625,16 @@ class MainActivity : AppCompatActivity() {
         val swDark = SwitchCompat(this).apply { text = "Mode Dark Gradasi"; isChecked = prefs.isDarkGradient; setOnCheckedChangeListener { _, c -> prefs.isDarkGradient = c; applyTheme() } }
         val swAuto = SwitchCompat(this).apply { text = "Auto Pilot (Next otomatis, STOP sebelum Finish)"; isChecked = prefs.autoPilotEnabled }
         val swAlarm = SwitchCompat(this).apply { text = "Notif Alarm & Getar Saat Selesai"; isChecked = prefs.finishAlarmEnabled }
-        box.addView(swDark); box.addView(swAuto); box.addView(swAlarm)
+        val swBgm = SwitchCompat(this).apply {
+            text = "Musik Latar (BGM)"
+            isChecked = prefs.bgmEnabled
+            setOnCheckedChangeListener { _, c ->
+                prefs.bgmEnabled = c
+                btnBgmQuick.text = if (c) "🎵" else "🔇"
+                bgm.startIfEnabled(c)
+            }
+        }
+        box.addView(swDark); box.addView(swAuto); box.addView(swAlarm); box.addView(swBgm)
 
         box.addView(TextView(this).apply { text = "\nMANAJEMEN NIK (UNLIMITED)"; textSize = 12f; setTypeface(null, Typeface.BOLD); setTextColor(Color.parseColor("#2563EB")) })
         val etNik = EditText(this).apply { hint = "NIK (misal 17084306)" }
@@ -1520,6 +1667,7 @@ class MainActivity : AppCompatActivity() {
                 prefs.aiCorrectionEnabled = swAi.isChecked
                 prefs.autoPilotEnabled = swAuto.isChecked
                 prefs.finishAlarmEnabled = swAlarm.isChecked
+                prefs.bgmEnabled = swBgm.isChecked
                 val newKey = etKey.text.toString().trim()
                 if (newKey != prefs.geminiApiKey) prefs.geminiVerified = false
                 prefs.geminiApiKey = newKey
@@ -1570,7 +1718,11 @@ class MainActivity : AppCompatActivity() {
 
         AlertDialog.Builder(this)
             .setView(box)
-            .setNeutralButton("Hapus Semua") { _, _ -> db.clearAllQa(); refreshCounters() }
+            .setNeutralButton("Hapus Semua") { _, _ ->
+                db.clearAllQa()
+                prefs.importedBuiltInFiles = emptySet()
+                refreshCounters()
+            }
             .setPositiveButton("Tutup", null)
             .setOnDismissListener { activeMateriAdapter = null; activeMateriStats = null; activeUploadStatus = null }
             .show()
