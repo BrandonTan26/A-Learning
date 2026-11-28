@@ -7,12 +7,14 @@ android {
     namespace = "com.personal.alearning"
     compileSdk = 34
 
+    val buildNum = (project.findProperty("appBuildNum") as String?)?.toIntOrNull() ?: 0
+
     defaultConfig {
         applicationId = "com.personal.alearning"
         minSdk = 24
         targetSdk = 34
-        versionCode = 1
-        versionName = "1.0.0-Personal"
+        versionCode = buildNum.coerceAtLeast(1)
+        versionName = "BT-V.2.${buildNum} ULTIMATE"
     }
 
     buildTypes {
