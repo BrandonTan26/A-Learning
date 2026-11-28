@@ -26,13 +26,13 @@ jobs:
           KEYSTORE_B64: ${{ secrets.KEYSTORE_B64 }}
         run: |
           if [ -z "$KEYSTORE_B64" ]; then
-            echo "ERROR: Secret KEYSTORE_B64 kosong! Cek Settings -> Secrets and variables -> Actions -> Repository secrets."
+            echo "ERROR: Secret KEYSTORE_B64 kosong! Cek Settings -> Secrets and variables -> Actions."
             exit 1
           fi
           echo "$KEYSTORE_B64" | tr -d '\n\r ' | base64 -d > bt-permanent.keystore
           keytool -list -keystore bt-permanent.keystore -storepass android -alias androiddebugkey
 
-      - name: Pre-Build Database Kisi-Kisi Siap Pakai (Instan 0 Detik)
+      - name: Pre-Build Database Kisi-Kisi Siap Pakai (Anti-Duplikat)
         run: |
           pip install --quiet pypdf || true
           python3 scripts/build_db.py
@@ -43,11 +43,10 @@ jobs:
         with:
           gradle-version: '8.7'
 
-      - name: - name: Build Debug APK
+      - name: Build Debug APK
         env:
           GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
         run: gradle assembleDebug -PappBuildNum=${{ github.run_number }} -PgeminiApiKey="$GEMINI_API_KEY" --stacktrace
-        run: gradle assembleDebug -PappBuildNum=${{ github.run_number }} --stacktrace
 
       - name: Rename APK ke BT-AH.apk
         run: cp app/build/outputs/apk/debug/app-debug.apk BT-AH.apk
