@@ -117,10 +117,7 @@ def parse_xlsx(path: str):
             root = ET.fromstring(z.read("xl/sharedStrings.xml"))
             for si in root.iter():
                 if si.tag.endswith("}si") or si.tag == "si":
-                    texts = []
-                    for t in si.iter():
-                        if (t.tag.endswith("}t") or t.tag == "t") and t.text:
-                            texts.append(t.text)
+                    texts = [t.text for t in si.iter() if (t.tag.endswith("}t") or t.tag == "t") and t.text]
                     shared.append("".join(texts).strip())
 
         sheet_names = sorted([n for n in z.namelist() if n.startswith("xl/worksheets/sheet") and n.endswith(".xml")])
@@ -139,10 +136,10 @@ def parse_xlsx(path: str):
                     ref_idx = col_ref_to_index(c_el.attrib.get("r", ""))
                     cur_col = ref_idx if ref_idx >= 0 else fallback_col
                     fallback_col = cur_col + 1
-                    val_parts = []
-                    for child in c_el.iter():
-                        if (child.tag.endswith("}v") or child.tag == "v" or child.tag.endswith("}t") or child.tag == "t") and child.text:
-                            val_parts.append(child.text)
+                    val_parts = [
+                        child.text for child in c_el.iter()
+                        if (child.tag.endswith("}v") or child.tag == "v" or child.tag.endswith("}t") or child.tag == "t") and child.text
+                    ]
                     raw = "".join(val_parts).strip()
                     if cell_type == "s" and raw.isdigit():
                         idx = int(raw)
@@ -164,8 +161,7 @@ def parse_csv(path: str):
         sample = f.read(2048)
         f.seek(0)
         delim = ";" if sample.count(";") > sample.count(",") else ","
-        reader = csv.reader(f, delimiter=delim)
-        for cols in reader:
+        for cols in csv.reader(f, delimiter=delim):
             row_map = {i: v.strip() for i, v in enumerate(cols) if v.strip()}
             if row_map and not mapping.detect_header(row_map):
                 qa = mapping.extract_qa(row_map)
@@ -217,8 +213,7 @@ def parse_pdf(path: str):
     out = []
     reader = PdfReader(path)
     for page in reader.pages:
-        txt = page.extract_text() or ""
-        out.extend(extract_text_block(txt))
+        out.extend(extract_text_block(page.extract_text() or ""))
     return out
 
 def parse_txt(path: str):
@@ -244,10 +239,6 @@ def main():
     cur.execute("PRAGMA user_version = 1")
 
     imported_files = []
-    total_rows = 0
-
-    if os.path.isdir(KISI_DIR):
-       imported_files = []
     seen_pairs = set()
     total_rows = 0
 
