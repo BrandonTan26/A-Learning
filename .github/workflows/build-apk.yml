@@ -21,11 +21,12 @@ jobs:
           java-version: '17'
           distribution: 'temurin'
 
-      - name: Cache Debug Keystore (Agar Bisa Update Timpa Langsung)
-        uses: actions/cache@v4
-        with:
-          path: ~/.android/debug.keystore
-          key: alearning-debug-keystore-v2
+      - name: Restore Permanent Keystore (Anti Bentrok Selamanya)
+        env:
+          KEYSTORE_B64: ${{ secrets.KEYSTORE_B64 }}
+        run: |
+          mkdir -p ~/.android
+          echo "$KEYSTORE_B64" | tr -d '\n\r ' | base64 -d > ~/.android/debug.keystore
 
       - name: Setup Gradle
         uses: gradle/actions/setup-gradle@v4
