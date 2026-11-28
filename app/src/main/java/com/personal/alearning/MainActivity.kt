@@ -1153,9 +1153,33 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
+   private fun installPrebuiltDbIfNeeded() {
+        val dbFile = getDatabasePath("alearning_unlimited_v1.db")
+        if (dbFile.exists() && dbFile.length() > 16384L) return
+        try {
+            dbFile.parentFile?.mkdirs()
+            assets.open("prebuilt_alearning.db").use { input ->
+                FileOutputStream(dbFile).use { output ->
+                    input.copyTo(output)
+                }
+            }
+            val manifestText = assets.open("prebuilt_manifest.json").bufferedReader().use { it.readText() }
+            val arr = JSONArray(manifestText)
+            val builtInSet = mutableSetOf<String>()
+            for (i in 0 until arr.length()) {
+                val name = arr.optString(i, "").trim()
+                if (name.isNotEmpty()) builtInSet.add(name)
+            }
+            if (builtInSet.isNotEmpty()) {
+                prefs.importedBuiltInFiles = prefs.importedBuiltInFiles + builtInSet
+            }
+        } catch (_: Exception) {}
+    }
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         prefs = PrefsManager(this)
+        installPrebuiltDbIfNeeded()
         db = DatabaseHelper(this)
         bgm = BgmManager(this)
 
