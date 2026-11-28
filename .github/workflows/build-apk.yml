@@ -21,12 +21,16 @@ jobs:
           java-version: '17'
           distribution: 'temurin'
 
-      - name: Restore Permanent Keystore (Anti Bentrok Selamanya)
+      - name: Restore & Verifikasi Keystore Permanen
         env:
           KEYSTORE_B64: ${{ secrets.KEYSTORE_B64 }}
         run: |
-          mkdir -p ~/.android
-          echo "$KEYSTORE_B64" | tr -d '\n\r ' | base64 -d > ~/.android/debug.keystore
+          if [ -z "$KEYSTORE_B64" ]; then
+            echo "ERROR: Secret KEYSTORE_B64 kosong! Cek Settings -> Secrets and variables -> Actions -> Repository secrets."
+            exit 1
+          fi
+          echo "$KEYSTORE_B64" | tr -d '\n\r ' | base64 -d > bt-permanent.keystore
+          keytool -list -keystore bt-permanent.keystore -storepass android -alias androiddebugkey
 
       - name: Pre-Build Database Kisi-Kisi Siap Pakai (Instan 0 Detik)
         run: |
