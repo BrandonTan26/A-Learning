@@ -1,0 +1,54 @@
+<?xml version="1.0" encoding="utf-8"?>
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    xmlns:aapt="http://schemas.android.com/aapt"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="108"
+    android:viewportHeight="108">
+
+    <path android:pathData="M24,6 L84,6 C93.94,6 102,14.06 102,24 L102,84 C102,93.94 93.94,102 84,102 L24,102 C14.06,102 6,93.94 6,84 L6,24 C6,14.06 14.06,6 24,6 Z">
+        <aapt:attr name="android:fillColor">
+            <gradient
+                android:startX="6"
+                android:startY="6"
+                android:endX="102"
+                android:endY="102"
+                android:type="linear">
+                <item android:offset="0.0" android:color="#0F172A" />
+                <item android:offset="0.5" android:color="#1D4ED8" />
+                <item android:offset="1.0" android:color="#7C3AED" />
+            </gradient>
+        </aapt:attr>
+    </path>
+
+    <path
+        android:pathData="M54,16 A38,38 0 1,1 53.99,16 Z"
+        android:strokeWidth="2.5"
+        android:strokeColor="#4038BDF8"
+        android:fillColor="#00000000" />
+
+    <path
+        android:pathData="M54,22 L80,33 L54,44 L28,33 Z"
+        android:fillColor="#38BDF8" />
+    <path
+        android:pathData="M74,36 L74,47 L78,47 L78,34 Z"
+        android:fillColor="#FACC15" />
+
+    <path android:pathData="M54,40 L78,84 L65,84 L60,73 L48,73 L43,84 L30,84 Z M54,53 L50,64 L58,64 Z">
+        <aapt:attr name="android:fillColor">
+            <gradient
+                android:startX="54"
+                android:startY="40"
+                android:endX="54"
+                android:endY="84"
+                android:type="linear">
+                <item android:offset="0.0" android:color="#FFFFFF" />
+                <item android:offset="1.0" android:color="#BAE6FD" />
+            </gradient>
+        </aapt:attr>
+    </path>
+
+    <path
+        android:pathData="M82,22 L84,27 L89,29 L84,31 L82,36 L80,31 L75,29 L80,27 Z"
+        android:fillColor="#FDE047" />
+</vector>
