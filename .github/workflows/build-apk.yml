@@ -28,6 +28,12 @@ jobs:
           mkdir -p ~/.android
           echo "$KEYSTORE_B64" | tr -d '\n\r ' | base64 -d > ~/.android/debug.keystore
 
+      - name: Pre-Build Database Kisi-Kisi Siap Pakai (Instan 0 Detik)
+        run: |
+          pip install --quiet pypdf || true
+          python3 scripts/build_db.py
+          rm -rf app/src/main/assets/kisi_kisi
+
       - name: Setup Gradle
         uses: gradle/actions/setup-gradle@v4
         with:
@@ -36,20 +42,21 @@ jobs:
       - name: Build Debug APK
         run: gradle assembleDebug -PappBuildNum=${{ github.run_number }} --stacktrace
 
+      - name: Rename APK ke BT-AH.apk
+        run: cp app/build/outputs/apk/debug/app-debug.apk BT-AH.apk
+
       - name: Upload APK Artifact
         uses: actions/upload-artifact@v4
         with:
-          name: ALearning-BT-V.2.${{ github.run_number }}-ULTIMATE
-          path: app/build/outputs/apk/debug/app-debug.apk
+          name: BT-AH-APK
+          path: BT-AH.apk
 
       - name: Publish GitHub Release untuk Auto Update Aplikasi
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           TAG="v2.${{ github.run_number }}"
-          APK_NAME="ALearning-BT-V.2.${{ github.run_number }}-ULTIMATE.apk"
-          cp app/build/outputs/apk/debug/app-debug.apk "$APK_NAME"
-          gh release create "$TAG" "$APK_NAME" \
+          gh release create "$TAG" "BT-AH.apk" \
             --title "BT-V.2.${{ github.run_number }} ULTIMATE" \
             --notes "Update otomatis BT-V.2.${{ github.run_number }} ULTIMATE" \
             --latest
