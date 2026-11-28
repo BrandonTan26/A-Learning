@@ -5,6 +5,9 @@ on:
     branches: [ "main", "master" ]
   workflow_dispatch:
 
+permissions:
+  contents: write
+
 jobs:
   build:
     runs-on: ubuntu-latest
@@ -18,16 +21,34 @@ jobs:
           java-version: '17'
           distribution: 'temurin'
 
+      - name: Cache Debug Keystore (Agar Bisa Update Timpa Langsung)
+        uses: actions/cache@v4
+        with:
+          path: ~/.android/debug.keystore
+          key: alearning-debug-keystore-v2
+
       - name: Setup Gradle
         uses: gradle/actions/setup-gradle@v4
         with:
           gradle-version: '8.7'
 
       - name: Build Debug APK
-        run: gradle assembleDebug --stacktrace
+        run: gradle assembleDebug -PappBuildNum=${{ github.run_number }} --stacktrace
 
       - name: Upload APK Artifact
         uses: actions/upload-artifact@v4
         with:
-          name: ALearning-Personal-Unlimited-APK
+          name: ALearning-BT-V.2.${{ github.run_number }}-ULTIMATE
           path: app/build/outputs/apk/debug/app-debug.apk
+
+      - name: Publish GitHub Release untuk Auto Update Aplikasi
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          TAG="v2.${{ github.run_number }}"
+          APK_NAME="ALearning-BT-V.2.${{ github.run_number }}-ULTIMATE.apk"
+          cp app/build/outputs/apk/debug/app-debug.apk "$APK_NAME"
+          gh release create "$TAG" "$APK_NAME" \
+            --title "BT-V.2.${{ github.run_number }} ULTIMATE" \
+            --notes "Update otomatis BT-V.2.${{ github.run_number }} ULTIMATE" \
+            --latest
