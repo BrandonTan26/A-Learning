@@ -1621,4 +1621,574 @@ class MainActivity : AppCompatActivity() {
         if (prefs.finishAlarmEnabled) {
             try {
                 val notifUri = RingtoneManager.getDefaultUri(RingtoneManager.TYPE_NOTIFICATION)
-                    ?: RingtoneManager.get
+                    ?: RingtoneManager.getDefaultUri(RingtoneManager.TYPE_ALARM)
+                RingtoneManager.getRingtone(applicationContext, notifUri)?.play()
+            } catch (_: Exception) {
+                try { ToneGenerator(AudioManager.STREAM_NOTIFICATION, 100).startTone(ToneGenerator.TONE_PROP_BEEP2, 600) } catch (_: Exception) {}
+            }
+            try {
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                    val vm = getSystemService(Context.VIBRATOR_MANAGER_SERVICE) as VibratorManager
+                    vm.defaultVibrator.vibrate(VibrationEffect.createWaveform(longArrayOf(0, 350, 150, 350), -1))
+                } else {
+                    @Suppress("DEPRECATION")
+                    val v = getSystemService(Context.VIBRATOR_SERVICE) as Vibrator
+                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) v.vibrate(VibrationEffect.createWaveform(longArrayOf(0, 350, 150, 350), -1))
+                    else @Suppress("DEPRECATION") v.vibrate(longArrayOf(0, 350, 150, 350), -1)
+                }
+            } catch (_: Exception) {}
+        }
+
+        AlertDialog.Builder(this)
+            .setTitle("🔔 Kuis Selesai Diisi Auto")
+            .setMessage(message)
+            .setPositiveButton("Oke, Cek & Finish Manual", null)
+            .show()
+    }
+
+    private fun navigateUrl() {
+        var u = etUrl.text.toString().trim()
+        if (u.isEmpty()) u = "https://alfalearning.sat.co.id/"
+        if (!u.startsWith("http://") && !u.startsWith("https://")) u = "https://$u"
+        webView.loadUrl(u)
+    }
+
+    private fun setStatus(badge: String, bgHex: String, txtHex: String, info: String) {
+        tvStatusBadge.text = badge
+        tvStatusBadge.background = gradBg(bgHex, bgHex, 8)
+        tvStatusBadge.setTextColor(Color.parseColor(txtHex))
+        tvStatusInfo.text = info
+    }
+
+    private fun updateContextForUrl(url: String) {
+        if (isScanning) return
+        if (url.contains("/login/")) {
+            setStatus("LOGIN", "#DBEAFE", "#1D4ED8", "Tekan PILIH NIK untuk login otomatis...")
+            btnAction.text = "PILIH NIK"
+            btnAction.background = gradBg("#2563EB", "#4F46E5", 12)
+        } else {
+            refreshCounters()
+            btnAction.text = "SCAN"
+            btnAction.background = gradBg("#2563EB", "#4F46E5", 12)
+        }
+    }
+
+    private fun refreshCounters() {
+        updateAiPill()
+        lifecycleScope.launch(Dispatchers.IO) {
+            val qa = db.getQaCount()
+            val hist = db.getHistoryCount()
+            withContext(Dispatchers.Main) {
+                btnMateri.text = "Materi ($qa)"
+                btnRiwayat.text = "Riwayat ($hist)"
+                if (!isScanning && !currentPageUrl.contains("/login/")) {
+                    val mode = if (prefs.autoPilotEnabled) "Auto" else "Manual"
+                    setStatus("SIAP", "#DCFCE7", "#15803D", "$qa materi • $mode")
+                }
+            }
+        }
+    }
+
+    private fun startScanning() {
+        isScanning = true
+        btnAction.text = "STOP"
+        btnAction.background = gradBg("#DC2626", "#B91C1C", 12)
+        runQuizScanCycle()
+    }
+
+    private fun stopScanning(reason: String, playAlarm: Boolean) {
+        isScanning = false
+        scanJob?.cancel()
+        btnAction.text = if (currentPageUrl.contains("/login/")) "PILIH NIK" else "SCAN"
+        btnAction.background = gradBg("#2563EB", "#4F46E5", 12)
+        refreshCounters()
+        if (playAlarm) triggerFinishAlarm(reason)
+        else Toast.makeText(this, reason, Toast.LENGTH_SHORT).show()
+    }
+
+    // ==================== TURBO SMART SCAN (HIJAU = BANK MODUL, KUNING = JAWABAN AI) ====================
+    private fun runQuizScanCycle() {
+        scanJob?.cancel()
+        setStatus("MEMBACA...", "#FEF3C7", "#B45309", "Membaca semua soal di halaman...")
+        webView.evaluateJavascript(MoodleJs.EXTRACT_Q) { raw ->
+            if (!isScanning) return@evaluateJavascript
+            val questions = parseQuestions(raw)
+            if (questions.isEmpty()) {
+                if (currentPageUrl.contains("/mod/quiz/summary.php")) {
+                    stopScanning("Sudah sampai halaman akhir (Summary)! Silakan klik Finish manual.", playAlarm = true)
+                } else {
+                    stopScanning("Tidak ditemukan soal kuis di halaman ini.", playAlarm = false)
+                }
+                return@evaluateJavascript
+            }
+
+            scanJob = lifecycleScope.launch(Dispatchers.IO) {
+                var answered = 0
+                val useAi = prefs.aiCorrectionEnabled && prefs.geminiApiKey.isNotBlank()
+
+                for (q in questions) {
+                    if (!isActive || !isScanning) break
+
+                    withContext(Dispatchers.Main) {
+                        setStatus("MODUL No.${q.numberText}", "#DCFCE7", "#15803D", "Cek bank modul No.${q.numberText}... ($answered/${questions.size})")
+                    }
+                    val candidates = db.findTopCandidatesForQuestion(q.questionText)
+                    val materiMatch = TextMatcher.findBestOptionMatch(q, candidates)
+
+                    var finalOption: ExtractedQuizOption? = null
+                    var finalBadge = ""
+                    var isAiBadge = false
+                    var histType = "BANK MODUL"
+                    var histConf = materiMatch?.confidence ?: 0
+
+                    // 1. DITEMUKAN KUAT DI BANK MODUL -> HIJAU (Instan)
+                    if (materiMatch != null && (materiMatch.confidence >= 80 || (materiMatch.questionScore >= 72 && materiMatch.answerScore >= 75))) {
+                        finalOption = materiMatch.option
+                        finalBadge = "✓ ${materiMatch.confidence}% • DITEMUKAN BANK MODUL"
+                        isAiBadge = false
+                        histType = "BANK MODUL"
+                        histConf = materiMatch.confidence
+                    } else if (materiMatch != null) {
+                        // 2. DITEMUKAN DI BANK MODUL (52-79%) -> Verifikasi AI dulu
+                        if (useAi) {
+                            withContext(Dispatchers.Main) {
+                                setStatus("VERIF No.${q.numberText}", "#FEF9C3", "#854D0E", "Verifikasi modul (${materiMatch.confidence}%)...")
+                            }
+                            val decision = GeminiHelper.verifyOrResearch(prefs.geminiApiKey, q, materiMatch, prefs.geminiActiveModel)
+                            if (decision != null) {
+                                finalOption = decision.option
+                                if (decision.verifiedFromMateri) {
+                                    // Cocok dengan Bank Modul -> HIJAU
+                                    finalBadge = "✓ ${materiMatch.confidence}% • DITEMUKAN BANK MODUL"
+                                    isAiBadge = false
+                                    histType = "BANK MODUL"
+                                    histConf = materiMatch.confidence
+                                } else {
+                                    // AI mengoreksi karena tidak cocok -> KUNING
+                                    finalBadge = "🤖 JAWABAN AI"
+                                    isAiBadge = true
+                                    histType = "JAWABAN AI"
+                                    histConf = 90
+                                }
+                            } else {
+                                finalOption = materiMatch.option
+                                finalBadge = "✓ ${materiMatch.confidence}% • DITEMUKAN BANK MODUL"
+                                isAiBadge = false
+                                histType = "BANK MODUL"
+                            }
+                        } else {
+                            finalOption = materiMatch.option
+                            finalBadge = "✓ ${materiMatch.confidence}% • DITEMUKAN BANK MODUL"
+                            isAiBadge = false
+                            histType = "BANK MODUL"
+                        }
+                    } else if (useAi) {
+                        // 3. TIDAK ADA DI KISI-KISI DATABASE -> KUNING (JAWABAN AI)
+                        withContext(Dispatchers.Main) {
+                            setStatus("AI No.${q.numberText}", "#FEF9C3", "#854D0E", "Jawaban AI No.${q.numberText}...")
+                        }
+                        val decision = GeminiHelper.verifyOrResearch(prefs.geminiApiKey, q, null, prefs.geminiActiveModel)
+                        if (decision != null) {
+                            finalOption = decision.option
+                            finalBadge = "🤖 JAWABAN AI"
+                            isAiBadge = true
+                            histType = "JAWABAN AI"
+                            histConf = 90
+                        }
+                    }
+
+                    if (finalOption != null) {
+                        answered++
+                        db.addHistory(QuizHistoryEntry(question = q.questionText, selectedAnswer = finalOption.labelText, sourceType = histType, confidence = histConf))
+                        withContext(Dispatchers.Main) {
+                            webView.evaluateJavascript(MoodleJs.clickOpt(finalOption.inputId, finalBadge, isAiBadge), null)
+                        }
+                    }
+                    delay(60)
+                }
+
+                withContext(Dispatchers.Main) {
+                    refreshCounters()
+                    if (!isScanning) return@withContext
+                    if (prefs.autoPilotEnabled) {
+                        setStatus("SELESAI ($answered/${questions.size})", "#DCFCE7", "#15803D", "Lanjut halaman berikutnya...")
+                        delay(200)
+                        if (!isScanning) return@withContext
+                        webView.evaluateJavascript(MoodleJs.CLICK_NEXT_SAFE) { res ->
+                            val cleanRes = res?.replace("\"", "")?.trim() ?: ""
+                            if (cleanRes == "LAST_PAGE") {
+                                stopScanning(
+                                    "Semua soal hingga halaman terakhir sudah selesai diisi otomatis ($answered/${questions.size} di halaman ini).\n\nAuto Pilot berhenti otomatis sebelum Finish agar kamu bisa cek ulang dan klik Finish sendiri.",
+                                    playAlarm = true
+                                )
+                            }
+                        }
+                    } else {
+                        stopScanning("Halaman selesai dipindai ($answered/${questions.size} terjawab).", playAlarm = false)
+                    }
+                }
+            }
+        }
+    }
+
+    private fun parseQuestions(raw: String?): List<ExtractedQuizQuestion> {
+        if (raw.isNullOrBlank() || raw == "null") return emptyList()
+        return try {
+            val json = if (raw.startsWith("\"") && raw.endsWith("\"")) JSONTokener(raw).nextValue().toString() else raw
+            val arr = JSONArray(json)
+            (0 until arr.length()).map { i ->
+                val o = arr.getJSONObject(i)
+                val oa = o.getJSONArray("options")
+                val opts = (0 until oa.length()).map { j ->
+                    val x = oa.getJSONObject(j)
+                    ExtractedQuizOption(x.getString("inputId"), x.getString("labelText"), x.optBoolean("isChecked", false))
+                }
+                ExtractedQuizQuestion(o.getString("domId"), o.getString("numberText"), o.getString("questionText"), opts)
+            }
+        } catch (_: Exception) { emptyList() }
+    }
+
+    // ==================== DIALOGS ====================
+    private fun showSettingsDialog() {
+        val scroll = ScrollView(this)
+        val box = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; setPadding(dp(16), dp(16), dp(16), dp(16)) }
+        scroll.addView(box)
+
+        box.addView(TextView(this).apply { text = "Pengaturan • ${getAppVersionName()}"; textSize = 17f; setTypeface(null, Typeface.BOLD) })
+
+        // ===== KARTU CEK UPDATE APLIKASI =====
+        val updateCard = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(12), dp(12), dp(12), dp(12))
+            background = gradBg("#F0FDF4", "#DCFCE7", 12, "#86EFAC")
+            layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply { topMargin = dp(10); bottomMargin = dp(8) }
+        }
+        val tvUpdateStatus = TextView(this).apply {
+            textSize = 12f; setTypeface(null, Typeface.BOLD)
+            setTextColor(Color.parseColor("#166534"))
+            text = "📦 Versi terpasang: ${getAppVersionName()}\nKlik 'Cek Update Aplikasi' untuk mengecek versi baru di GitHub."
+        }
+        val updateBtnRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply { topMargin = dp(8) }
+        }
+        val btnDoUpdate = Button(this).apply {
+            layoutParams = LinearLayout.LayoutParams(0, dp(40), 1f).apply { marginStart = dp(6) }
+            text = "⬇️ Update Aplikasi"
+            textSize = 12f
+            isEnabled = false
+            setTextColor(Color.parseColor("#CBD5E1"))
+            background = gradBg("#94A3B8", "#64748B", 10)
+            setOnClickListener {
+                val rel = latestFoundRelease ?: return@setOnClickListener
+                isEnabled = false
+                downloadAndInstallApk(rel) { status ->
+                    tvUpdateStatus.text = status
+                }
+            }
+        }
+        val btnCheckApp = Button(this).apply {
+            layoutParams = LinearLayout.LayoutParams(0, dp(40), 1f)
+            text = "🔍 Cek Update"
+            textSize = 12f
+            setTextColor(Color.WHITE)
+            background = gradBg("#16A34A", "#15803D", 10)
+            setOnClickListener {
+                text = "⏳ Mengecek..."
+                tvUpdateStatus.text = "⏳ Mengecek rilis terbaru di GitHub..."
+                btnDoUpdate.isEnabled = false
+                btnDoUpdate.setTextColor(Color.parseColor("#CBD5E1"))
+                btnDoUpdate.background = gradBg("#94A3B8", "#64748B", 10)
+
+                lifecycleScope.launch(Dispatchers.IO) {
+                    val rel = fetchLatestRelease()
+                    val currentCode = getAppVersionCode()
+                    withContext(Dispatchers.Main) {
+                        text = "🔍 Cek Update"
+                        if (rel == null) {
+                            latestFoundRelease = null
+                            tvUpdateStatus.text = "ℹ️ Belum ada rilis update di GitHub atau koneksi terputus."
+                        } else if (rel.buildNumber > currentCode) {
+                            latestFoundRelease = rel
+                            tvUpdateStatus.text = "🎉 UPDATE TERSEDIA: ${rel.versionTitle}!\nKlik tombol 'Update Aplikasi' di samping untuk langsung update."
+                            btnDoUpdate.isEnabled = true
+                            btnDoUpdate.setTextColor(Color.WHITE)
+                            btnDoUpdate.background = gradBg("#2563EB", "#4F46E5", 10)
+                        } else {
+                            latestFoundRelease = null
+                            tvUpdateStatus.text = "✅ Aplikasi kamu sudah versi paling baru (${getAppVersionName()})."
+                            btnDoUpdate.isEnabled = false
+                            btnDoUpdate.setTextColor(Color.parseColor("#CBD5E1"))
+                            btnDoUpdate.background = gradBg("#94A3B8", "#64748B", 10)
+                        }
+                    }
+                }
+            }
+        }
+        updateBtnRow.addView(btnCheckApp); updateBtnRow.addView(btnDoUpdate)
+        updateCard.addView(tvUpdateStatus); updateCard.addView(updateBtnRow)
+        box.addView(updateCard)
+
+        // ===== KARTU GEMINI AI =====
+        val aiCard = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(12), dp(12), dp(12), dp(12))
+            background = gradBg("#EFF6FF", "#E0E7FF", 12, "#93C5FD")
+            layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply { bottomMargin = dp(10) }
+        }
+        val tvAiStatus = TextView(this).apply {
+            textSize = 12f; setTypeface(null, Typeface.BOLD)
+            text = if (prefs.geminiVerified && prefs.geminiApiKey.isNotBlank()) "✅ STATUS GEMINI: AKTIF (${prefs.geminiActiveModel})"
+            else if (prefs.geminiApiKey.isNotBlank()) "⏳ STATUS GEMINI: API Key tersimpan (klik Tes untuk cek)"
+            else "❌ STATUS GEMINI: BELUM AKTIF (masukkan API Key)"
+            setTextColor(Color.parseColor(if (prefs.geminiVerified) "#15803D" else "#1E3A8A"))
+        }
+        val swAi = SwitchCompat(this).apply { text = "Aktifkan AI Verifikasi & Riset (Gemini)"; isChecked = prefs.aiCorrectionEnabled }
+        val etKey = EditText(this).apply {
+            hint = "Tempel Gemini API Key (AQ... / AIza...)"
+            setText(prefs.geminiApiKey)
+            inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_PASSWORD
+        }
+        val btnTestAi = Button(this).apply {
+            text = "⚡ TES GEMINI AI SEKARANG"
+            setTextColor(Color.WHITE)
+            background = gradBg("#2563EB", "#4F46E5", 10)
+            setOnClickListener {
+                val key = etKey.text.toString().trim()
+                prefs.geminiApiKey = key
+                text = "⏳ Mengecek koneksi Gemini..."
+                tvAiStatus.text = "⏳ Menghubungi server Google Gemini..."
+                lifecycleScope.launch(Dispatchers.IO) {
+                    val res = GeminiHelper.testKey(key)
+                    prefs.geminiVerified = res.ok
+                    prefs.geminiActiveModel = res.model
+                    withContext(Dispatchers.Main) {
+                        text = "⚡ TES GEMINI AI SEKARANG"
+                        tvAiStatus.text = if (res.ok) "✅ STATUS GEMINI: ${res.message}" else "❌ STATUS GEMINI: ${res.message}"
+                        tvAiStatus.setTextColor(Color.parseColor(if (res.ok) "#15803D" else "#DC2626"))
+                        updateAiPill()
+                        Toast.makeText(this@MainActivity, res.message, Toast.LENGTH_LONG).show()
+                    }
+                }
+            }
+        }
+        aiCard.addView(tvAiStatus); aiCard.addView(swAi); aiCard.addView(etKey); aiCard.addView(btnTestAi)
+        box.addView(aiCard)
+
+        val swDark = SwitchCompat(this).apply { text = "Mode Dark Gradasi"; isChecked = prefs.isDarkGradient; setOnCheckedChangeListener { _, c -> prefs.isDarkGradient = c; applyTheme() } }
+        val swAuto = SwitchCompat(this).apply { text = "Auto Pilot (Next otomatis, STOP sebelum Finish)"; isChecked = prefs.autoPilotEnabled }
+        val swAlarm = SwitchCompat(this).apply { text = "Notif Alarm & Getar Saat Selesai"; isChecked = prefs.finishAlarmEnabled }
+        val swBgm = SwitchCompat(this).apply {
+            text = "Musik Latar (BGM)"
+            isChecked = prefs.bgmEnabled
+            setOnCheckedChangeListener { _, c ->
+                prefs.bgmEnabled = c
+                btnBgmQuick.text = if (c) "🎵" else "🔇"
+                bgm.startIfEnabled(c)
+            }
+        }
+        box.addView(swDark); box.addView(swAuto); box.addView(swAlarm); box.addView(swBgm)
+
+        box.addView(TextView(this).apply { text = "\nMANAJEMEN NIK (UNLIMITED)"; textSize = 12f; setTypeface(null, Typeface.BOLD); setTextColor(Color.parseColor("#2563EB")) })
+        val etNik = EditText(this).apply { hint = "Masukkan NIK" }
+        val etPw = EditText(this).apply { hint = "Password (opsional)"; inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_PASSWORD }
+        val nikBox = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+
+        fun renderNiks() {
+            nikBox.removeAllViews()
+            db.getAllNiks().forEach { acc ->
+                val r = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER_VERTICAL }
+                r.addView(TextView(this).apply { layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f); text = "${acc.nik} (${if (acc.password.isBlank()) "tanpa PW" else "••••"})" })
+                r.addView(Button(this).apply { text = "Hapus"; setOnClickListener { db.deleteNik(acc.id); renderNiks() } })
+                nikBox.addView(r)
+            }
+        }
+        renderNiks()
+
+        val btnAddNik = Button(this).apply {
+            text = "+ Tambah NIK"
+            setOnClickListener {
+                val n = etNik.text.toString().trim()
+                if (n.isNotEmpty()) { db.upsertNik(n, etPw.text.toString()); etNik.text.clear(); etPw.text.clear(); renderNiks() }
+            }
+        }
+        box.addView(etNik); box.addView(etPw); box.addView(btnAddNik); box.addView(nikBox)
+
+        AlertDialog.Builder(this)
+            .setView(scroll)
+            .setPositiveButton("Simpan") { _, _ ->
+                prefs.aiCorrectionEnabled = swAi.isChecked
+                prefs.autoPilotEnabled = swAuto.isChecked
+                prefs.finishAlarmEnabled = swAlarm.isChecked
+                prefs.bgmEnabled = swBgm.isChecked
+                val newKey = etKey.text.toString().trim()
+                if (newKey != prefs.geminiApiKey) prefs.geminiVerified = false
+                prefs.geminiApiKey = newKey
+                switchAutoQuick.isChecked = prefs.autoPilotEnabled
+                refreshCounters()
+                Toast.makeText(this, "Pengaturan disimpan!", Toast.LENGTH_SHORT).show()
+            }
+            .setNegativeButton("Tutup", null)
+            .show()
+    }
+
+    private fun showMateriDialog() {
+        val box = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; setPadding(dp(14), dp(14), dp(14), dp(14)) }
+        val tvStats = TextView(this).apply { textSize = 12f; setPadding(0, 0, 0, dp(8)) }
+        val tvProg = TextView(this).apply { textSize = 12f; setTextColor(Color.parseColor("#2563EB")); visibility = View.GONE }
+        activeMateriStats = tvStats; activeUploadStatus = tvProg
+
+        val btnCheckUpdate = Button(this).apply {
+            text = "🔄 Cek Update Kisi-Kisi dari GitHub"
+            setTextColor(Color.WHITE)
+            background = gradBg("#16A34A", "#15803D", 10)
+            layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(42)).apply { bottomMargin = dp(8) }
+            setOnClickListener { checkGithubUpdates(manualTrigger = true) }
+        }
+
+        val btnRow = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
+        val btnUp = Button(this).apply {
+            layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+            text = "+ Upload dari HP"
+            setOnClickListener { filePicker.launch(arrayOf("*/*")) }
+        }
+        val btnMan = Button(this).apply {
+            text = "+ Manual"
+            setOnClickListener { showManualAddQaDialog { reloadMateri("") } }
+        }
+        btnRow.addView(btnUp); btnRow.addView(btnMan)
+
+        val etSearch = EditText(this).apply { hint = "Cari soal / jawaban..."; setSingleLine(true) }
+        val rv = RecyclerView(this).apply {
+            layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(290))
+            layoutManager = LinearLayoutManager(this@MainActivity)
+        }
+        val adapter = QaListAdapter(emptyList()) { entry -> db.deleteQaById(entry.id); reloadMateri(etSearch.text.toString()) }
+        activeMateriAdapter = adapter
+        rv.adapter = adapter
+        reloadMateri("")
+
+        etSearch.addTextChangedListener(object : TextWatcher {
+            override fun beforeTextChanged(s: CharSequence?, start: Int, count: Int, after: Int) {}
+            override fun onTextChanged(s: CharSequence?, start: Int, before: Int, count: Int) { reloadMateri(s?.toString() ?: "") }
+            override fun afterTextChanged(s: Editable?) {}
+        })
+
+        box.addView(TextView(this).apply { text = "Database Materi (Auto-Sync GitHub)"; textSize = 17f; setTypeface(null, Typeface.BOLD) })
+        box.addView(tvStats); box.addView(btnCheckUpdate); box.addView(btnRow); box.addView(tvProg); box.addView(etSearch); box.addView(rv)
+
+        AlertDialog.Builder(this)
+            .setView(box)
+            .setNeutralButton("Hapus Semua") { _, _ ->
+                db.clearAllQa()
+                prefs.importedBuiltInFiles = emptySet()
+                prefs.syncedGithubFiles = emptySet()
+                refreshCounters()
+            }
+            .setPositiveButton("Tutup", null)
+            .setOnDismissListener { activeMateriAdapter = null; activeMateriStats = null; activeUploadStatus = null }
+            .show()
+    }
+
+    private fun reloadMateri(q: String) {
+        lifecycleScope.launch(Dispatchers.IO) {
+            val items = db.searchQa(q, 100)
+            val total = db.getQaCount()
+            val files = db.getSourceFileCount()
+            withContext(Dispatchers.Main) {
+                activeMateriAdapter?.update(items)
+                activeMateriStats?.text = "$files file • $total soal tersimpan di SQLite FTS4"
+                refreshCounters()
+            }
+        }
+    }
+
+    private fun handleFilesUpload(uris: List<Uri>) {
+        activeUploadStatus?.visibility = View.VISIBLE
+        activeUploadStatus?.text = "Memulai streaming upload ${uris.size} file..."
+        lifecycleScope.launch(Dispatchers.IO) {
+            var total = 0
+            for (uri in uris) {
+                try {
+                    total += StreamingFileParser.parseAndStore(this@MainActivity, uri, db) { msg ->
+                        runOnUiThread { activeUploadStatus?.text = msg }
+                    }
+                } catch (e: Exception) {
+                    runOnUiThread { Toast.makeText(this@MainActivity, "Gagal baca file: ${e.message}", Toast.LENGTH_LONG).show() }
+                }
+            }
+            withContext(Dispatchers.Main) {
+                activeUploadStatus?.text = "Selesai! +$total soal ditambahkan."
+                reloadMateri("")
+            }
+        }
+    }
+
+    private fun showManualAddQaDialog(onDone: () -> Unit) {
+        val box = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; setPadding(dp(16), dp(10), dp(16), dp(10)) }
+        val etQ = EditText(this).apply { hint = "Tulis pertanyaan..." }
+        val etA = EditText(this).apply { hint = "Tulis jawaban benar..." }
+        box.addView(etQ); box.addView(etA)
+        AlertDialog.Builder(this).setTitle("Tambah Soal Manual").setView(box)
+            .setPositiveButton("Simpan") { _, _ ->
+                val q = etQ.text.toString().trim(); val a = etA.text.toString().trim()
+                if (q.isNotEmpty() && a.isNotEmpty()) { db.insertQaBatch(listOf(QaEntry(sourceFile = "Manual", question = q, answer = a))); onDone() }
+            }.setNegativeButton("Batal", null).show()
+    }
+
+    private fun showHistoryDialog() {
+        lifecycleScope.launch(Dispatchers.IO) {
+            val h = db.getRecentHistory(80)
+            withContext(Dispatchers.Main) {
+                if (h.isEmpty()) { Toast.makeText(this@MainActivity, "Belum ada riwayat jawaban.", Toast.LENGTH_SHORT).show(); return@withContext }
+                val arr = h.map { "[${it.sourceType} ${it.confidence}%]\n${it.question.take(90)}\n→ ${it.selectedAnswer}" }.toTypedArray()
+                AlertDialog.Builder(this@MainActivity).setTitle("Riwayat (${h.size})").setItems(arr, null)
+                    .setNeutralButton("Bersihkan") { _, _ -> db.clearHistory(); refreshCounters() }
+                    .setPositiveButton("Tutup", null).show()
+            }
+        }
+    }
+
+    private fun showNikPickerDialog() {
+        val niks = db.getAllNiks()
+        if (niks.isEmpty()) { Toast.makeText(this, "Tambahkan NIK dulu di Pengaturan (⚙).", Toast.LENGTH_LONG).show(); showSettingsDialog(); return }
+        val labels = niks.map { "${it.nik} ${if (it.password.isBlank()) "(Isi NIK saja)" else "(Auto Login)"}" }.toTypedArray()
+        AlertDialog.Builder(this).setTitle("Pilih NIK & Login Otomatis").setItems(labels) { _, i ->
+            webView.evaluateJavascript(MoodleJs.autoLogin(niks[i].nik, niks[i].password), null)
+        }.setNegativeButton("Batal", null).show()
+    }
+
+    @Suppress("DEPRECATION")
+    override fun onBackPressed() {
+        if (webView.canGoBack()) webView.goBack() else super.onBackPressed()
+    }
+
+    inner class QaListAdapter(private var items: List<QaEntry>, private val onDel: (QaEntry) -> Unit) : RecyclerView.Adapter<QaListAdapter.VH>() {
+        inner class VH(val card: LinearLayout, val tvQ: TextView, val tvA: TextView, val tvFile: TextView, val btnDel: TextView) : RecyclerView.ViewHolder(card)
+        fun update(n: List<QaEntry>) { items = n; notifyDataSetChanged() }
+        override fun onCreateViewHolder(parent: ViewGroup, viewType: Int): VH {
+            val card = LinearLayout(parent.context).apply {
+                orientation = LinearLayout.VERTICAL
+                setPadding(dp(10), dp(10), dp(10), dp(10))
+                background = gradBg("#FFFFFF", "#F1F5F9", 10, "#E2E8F0")
+                layoutParams = RecyclerView.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply { bottomMargin = dp(8) }
+            }
+            val top = LinearLayout(parent.context).apply { orientation = LinearLayout.HORIZONTAL }
+            val tvFile = TextView(parent.context).apply { layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f); textSize = 11f; setTextColor(Color.parseColor("#64748B")) }
+            val btnDel = TextView(parent.context).apply { text = "🗑"; textSize = 14f; setPadding(dp(6), 0, dp(6), 0) }
+            top.addView(tvFile); top.addView(btnDel)
+            val tvQ = TextView(parent.context).apply { textSize = 13f; setTypeface(null, Typeface.BOLD); setTextColor(Color.parseColor("#0F172A")) }
+            val tvA = TextView(parent.context).apply { textSize = 13f; setTypeface(null, Typeface.BOLD); setTextColor(Color.parseColor("#16A34A")) }
+            card.addView(top); card.addView(tvQ); card.addView(tvA)
+            return VH(card, tvQ, tvA, tvFile, btnDel)
+        }
+        override fun onBindViewHolder(h: VH, pos: Int) {
+            val item = items[pos]
+            h.tvFile.text = item.sourceFile
+            h.tvQ.text = item.question
+            h.tvA.text = "✓ ${item.answer}"
+            h.btnDel.setOnClickListener { onDel(item) }
+        }
+        override fun getItemCount(): Int = items.size
+    }
+}
