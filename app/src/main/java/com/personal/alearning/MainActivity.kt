@@ -50,6 +50,9 @@ import org.json.JSONObject
 import org.json.JSONTokener
 import org.xmlpull.v1.XmlPullParser
 import java.io.BufferedReader
+import java.io.File
+import java.io.FileInputStream
+import java.io.FileOutputStream
 import java.io.InputStream
 import java.io.InputStreamReader
 import java.util.concurrent.TimeUnit
@@ -128,9 +131,13 @@ class PrefsManager(context: Context) {
     var importedBuiltInFiles: Set<String>
         get() = prefs.getStringSet("imported_builtin_files", emptySet())?.toSet() ?: emptySet()
         set(v) = prefs.edit().putStringSet("imported_builtin_files", v).apply()
+
+    var syncedGithubFiles: Set<String>
+        get() = prefs.getStringSet("synced_github_files", emptySet())?.toSet() ?: emptySet()
+        set(v) = prefs.edit().putStringSet("synced_github_files", v).apply()
 }
 
-// ==================== BGM MANAGER (LAGU BAWAAN DARI GITHUB ASSETS) ====================
+// ==================== BGM MANAGER ====================
 class BgmManager(private val context: Context) {
     private var mediaPlayer: MediaPlayer? = null
 
@@ -151,9 +158,7 @@ class BgmManager(private val context: Context) {
                 prepare()
                 start()
             }
-        } catch (_: Exception) {
-            // Aman jika file assets/bgm.mp3 belum diupload ke GitHub
-        }
+        } catch (_: Exception) {}
     }
 
     fun pause() {
@@ -171,7 +176,7 @@ class BgmManager(private val context: Context) {
     }
 }
 
-// ==================== SMART TEXT MATCHER (FAST & AKURAT) ====================
+// ==================== SMART TEXT MATCHER ====================
 object TextMatcher {
     private val nonAlphaNum = Regex("[^a-z0-9\\s]")
     private val multiSpace = Regex("\\s+")
@@ -422,7 +427,7 @@ class DatabaseHelper(context: Context) : SQLiteOpenHelper(context, "alearning_un
     fun clearHistory() { writableDatabase.delete("quiz_history", null, null) }
 }
 
-// ==================== STREAMING FILE PARSER (SUPPORT UPLOAD HP & BUILT-IN GITHUB ASSETS) ====================
+// ==================== STREAMING FILE PARSER (HP, ASSETS & GITHUB AUTO-UPDATE) ====================
 object StreamingFileParser {
 
     fun getFileName(context: Context, uri: Uri): String {
@@ -441,6 +446,10 @@ object StreamingFileParser {
 
     fun parseFromAsset(context: Context, assetPath: String, displayName: String, db: DatabaseHelper, onProgress: (String) -> Unit): Int {
         return parseFromProvider(context, displayName, { context.assets.open(assetPath) }, db, onProgress)
+    }
+
+    fun parseFromFile(context: Context, file: File, displayName: String, db: DatabaseHelper, onProgress: (String) -> Unit): Int {
+        return parseFromProvider(context, displayName, { FileInputStream(file) }, db, onProgress)
     }
 
     private fun parseFromProvider(
@@ -736,7 +745,7 @@ object StreamingFileParser {
     }
 }
 
-// ==================== GEMINI AI HELPER (CEPAT + HEADER x-goog-api-key) ====================
+// ==================== GEMINI AI HELPER ====================
 object GeminiHelper {
     private val client = OkHttpClient.Builder()
         .connectTimeout(7, TimeUnit.SECONDS)
@@ -891,7 +900,7 @@ object GeminiHelper {
     }
 }
 
-// ==================== MOODLE JS (SUPER CEPAT + BADGE KANAN + STOP SEBELUM FINISH) ====================
+// ==================== MOODLE JS ====================
 object MoodleJs {
     const val BASE = """
         (function() {
@@ -1027,6 +1036,10 @@ object MoodleJs {
 // ==================== MAIN ACTIVITY ====================
 class MainActivity : AppCompatActivity() {
 
+    companion object {
+        private const val GITHUB_KISI_API = "https://api.github.com/repos/BrandonTan26/A-Learning/contents/app/src/main/assets/kisi_kisi"
+    }
+
     private lateinit var prefs: PrefsManager
     private lateinit var db: DatabaseHelper
     private lateinit var bgm: BgmManager
@@ -1077,7 +1090,12 @@ class MainActivity : AppCompatActivity() {
         applyTheme()
         setupWebView()
         refreshCounters()
-        loadBuiltInKisiKisiFromAssets()
+
+        // Muat kisi-kisi bawaan APK dulu, lalu otomatis cek kisi-kisi terbaru dari GitHub
+        lifecycleScope.launch(Dispatchers.IO) {
+            loadBuiltInKisiKisiSync()
+            syncKisiKisiFromGithubInternal(manualTrigger = false)
+        }
 
         etUrl.setText(prefs.lastUrl)
         webView.loadUrl(prefs.lastUrl)
@@ -1098,45 +1116,152 @@ class MainActivity : AppCompatActivity() {
         super.onDestroy()
     }
 
-    private fun loadBuiltInKisiKisiFromAssets() {
+    private suspend fun loadBuiltInKisiKisiSync() {
+        try {
+            val files = assets.list("kisi_kisi")?.toList() ?: emptyList()
+            if (files.isEmpty()) return
+
+            val alreadyImported = prefs.importedBuiltInFiles.toMutableSet()
+            val newFiles = files.filter { name ->
+                val lower = name.lowercase()
+                name !in alreadyImported && (
+                    lower.endsWith(".xlsx") || lower.endsWith(".csv") ||
+                    lower.endsWith(".json") || lower.endsWith(".pdf") || lower.endsWith(".txt")
+                )
+            }
+            if (newFiles.isEmpty()) return
+
+            var totalAdded = 0
+            for (name in newFiles) {
+                withContext(Dispatchers.Main) {
+                    setStatus("LOAD DB", "#DBEAFE", "#1D4ED8", "Memuat kisi-kisi bawaan: $name...")
+                }
+                try {
+                    totalAdded += StreamingFileParser.parseFromAsset(this, "kisi_kisi/$name", "[Bawaan] $name", db) {}
+                    alreadyImported.add(name)
+                } catch (_: Exception) {}
+            }
+            prefs.importedBuiltInFiles = alreadyImported
+            withContext(Dispatchers.Main) {
+                refreshCounters()
+                if (totalAdded > 0) {
+                    Toast.makeText(this@MainActivity, "✅ +$totalAdded soal kisi-kisi bawaan dimuat!", Toast.LENGTH_SHORT).show()
+                }
+            }
+        } catch (_: Exception) {}
+    }
+
+    private fun checkGithubUpdates(manualTrigger: Boolean) {
         lifecycleScope.launch(Dispatchers.IO) {
-            try {
-                val files = assets.list("kisi_kisi")?.toList() ?: emptyList()
-                if (files.isEmpty()) return@launch
+            syncKisiKisiFromGithubInternal(manualTrigger)
+        }
+    }
 
-                val alreadyImported = prefs.importedBuiltInFiles.toMutableSet()
-                val newFiles = files.filter { name ->
-                    val lower = name.lowercase()
-                    name !in alreadyImported && (
-                        lower.endsWith(".xlsx") || lower.endsWith(".csv") ||
-                        lower.endsWith(".json") || lower.endsWith(".pdf") || lower.endsWith(".txt")
-                    )
-                }
-                if (newFiles.isEmpty()) return@launch
+    private suspend fun syncKisiKisiFromGithubInternal(manualTrigger: Boolean) {
+        if (manualTrigger) {
+            withContext(Dispatchers.Main) {
+                activeUploadStatus?.visibility = View.VISIBLE
+                activeUploadStatus?.text = "🔄 Mengecek kisi-kisi terbaru di GitHub..."
+                setStatus("CEK UPDATE", "#DBEAFE", "#1D4ED8", "Mengecek update kisi-kisi di GitHub...")
+            }
+        }
+        try {
+            val client = OkHttpClient.Builder()
+                .connectTimeout(12, TimeUnit.SECONDS)
+                .readTimeout(25, TimeUnit.SECONDS)
+                .build()
+            val req = Request.Builder()
+                .url(GITHUB_KISI_API)
+                .addHeader("Accept", "application/vnd.github.v3+json")
+                .addHeader("User-Agent", "ALearningPersonal")
+                .get()
+                .build()
 
-                var totalAdded = 0
-                for (name in newFiles) {
-                    withContext(Dispatchers.Main) {
-                        setStatus("LOAD DB", "#DBEAFE", "#1D4ED8", "Memuat kisi-kisi bawaan: $name...")
+            client.newCall(req).execute().use { resp ->
+                if (!resp.isSuccessful) {
+                    if (manualTrigger) {
+                        withContext(Dispatchers.Main) {
+                            activeUploadStatus?.text = "Gagal cek GitHub (HTTP ${resp.code}). Pastikan repo berstatus Public."
+                            refreshCounters()
+                        }
                     }
-                    try {
-                        totalAdded += StreamingFileParser.parseFromAsset(
-                            this@MainActivity,
-                            "kisi_kisi/$name",
-                            "[Bawaan] $name",
-                            db
-                        ) {}
-                        alreadyImported.add(name)
-                    } catch (_: Exception) {}
+                    return
                 }
-                prefs.importedBuiltInFiles = alreadyImported
+
+                val arr = JSONArray(resp.body?.string() ?: "[]")
+                val synced = prefs.syncedGithubFiles.toMutableSet()
+                val builtIn = prefs.importedBuiltInFiles
+                var totalAdded = 0
+                var newFileCount = 0
+
+                for (i in 0 until arr.length()) {
+                    val obj = arr.optJSONObject(i) ?: continue
+                    if (obj.optString("type") != "file") continue
+                    val name = obj.optString("name", "")
+                    val sha = obj.optString("sha", "")
+                    val dlUrl = obj.optString("download_url", "")
+                    val lower = name.lowercase()
+                    if (dlUrl.isBlank() || !(lower.endsWith(".xlsx") || lower.endsWith(".csv") || lower.endsWith(".json") || lower.endsWith(".pdf") || lower.endsWith(".txt"))) {
+                        continue
+                    }
+
+                    val key = "$name|$sha"
+                    if (key in synced) continue
+
+                    // Hindari dobel untuk file yang sudah masuk dari assets bawaan APK
+                    if (name in builtIn && synced.none { it.startsWith("$name|") }) {
+                        synced.add(key)
+                        continue
+                    }
+
+                    newFileCount++
+                    withContext(Dispatchers.Main) {
+                        activeUploadStatus?.visibility = View.VISIBLE
+                        activeUploadStatus?.text = "⬇️ Mengunduh kisi-kisi baru: $name..."
+                        setStatus("UPDATE DB", "#DBEAFE", "#1D4ED8", "Update kisi-kisi: $name...")
+                    }
+
+                    val tmpFile = File(cacheDir, "gh_sync_${System.currentTimeMillis()}_$name")
+                    try {
+                        val dlReq = Request.Builder().url(dlUrl).addHeader("User-Agent", "ALearningPersonal").get().build()
+                        client.newCall(dlReq).execute().use { dlResp ->
+                            if (dlResp.isSuccessful) {
+                                dlResp.body?.byteStream()?.use { input ->
+                                    FileOutputStream(tmpFile).use { output -> input.copyTo(output) }
+                                }
+                                totalAdded += StreamingFileParser.parseFromFile(this, tmpFile, "[GitHub] $name", db) { msg ->
+                                    runOnUiThread { activeUploadStatus?.text = msg }
+                                }
+                                synced.add(key)
+                            }
+                        }
+                    } finally {
+                        if (tmpFile.exists()) tmpFile.delete()
+                    }
+                }
+
+                prefs.syncedGithubFiles = synced
                 withContext(Dispatchers.Main) {
                     refreshCounters()
-                    if (totalAdded > 0) {
-                        Toast.makeText(this@MainActivity, "✅ +$totalAdded soal kisi-kisi bawaan berhasil dimuat!", Toast.LENGTH_LONG).show()
+                    if (activeMateriAdapter != null) reloadMateri("")
+                    if (newFileCount > 0) {
+                        val msg = "✅ Update selesai! +$totalAdded soal baru dari $newFileCount file GitHub."
+                        activeUploadStatus?.text = msg
+                        Toast.makeText(this@MainActivity, msg, Toast.LENGTH_LONG).show()
+                    } else if (manualTrigger) {
+                        val msg = "✅ Database sudah paling baru (belum ada kisi-kisi baru di GitHub)."
+                        activeUploadStatus?.text = msg
+                        Toast.makeText(this@MainActivity, msg, Toast.LENGTH_SHORT).show()
                     }
                 }
-            } catch (_: Exception) {}
+            }
+        } catch (e: Exception) {
+            if (manualTrigger) {
+                withContext(Dispatchers.Main) {
+                    activeUploadStatus?.text = "Gagal cek update: ${e.message}"
+                    refreshCounters()
+                }
+            }
         }
     }
 
@@ -1434,7 +1559,7 @@ class MainActivity : AppCompatActivity() {
         else Toast.makeText(this, reason, Toast.LENGTH_SHORT).show()
     }
 
-    // ==================== TURBO SMART SCAN (MODUL VERIFIED DULU -> BARU AI) ====================
+    // ==================== TURBO SMART SCAN ====================
     private fun runQuizScanCycle() {
         scanJob?.cancel()
         setStatus("MEMBACA...", "#FEF3C7", "#B45309", "Membaca semua soal di halaman...")
@@ -1469,13 +1594,11 @@ class MainActivity : AppCompatActivity() {
                     var histType = "MATERI"
                     var histConf = materiMatch?.confidence ?: 0
 
-                    // 1. PRIORITAS UTAMA: Modul terverifikasi kuat -> LANGSUNG KLIK INSTAN!
                     if (materiMatch != null && (materiMatch.confidence >= 80 || (materiMatch.questionScore >= 72 && materiMatch.answerScore >= 75))) {
                         finalOption = materiMatch.option
                         finalBadge = "✓ MATERI ${materiMatch.confidence}% • VALID"
                         isAiBadge = false
                     } else if (materiMatch != null) {
-                        // 2. Ada di modul tapi ragu (52% - 79%) -> Verifikasi cepat lewat AI
                         if (useAi) {
                             withContext(Dispatchers.Main) {
                                 setStatus("VERIF No.${q.numberText}", "#FEF3C7", "#B45309", "Verifikasi AI (${materiMatch.confidence}%)...")
@@ -1504,7 +1627,6 @@ class MainActivity : AppCompatActivity() {
                             isAiBadge = false
                         }
                     } else if (useAi) {
-                        // 3. Tidak ada di modul/database -> Baru dikerjakan AI!
                         withContext(Dispatchers.Main) {
                             setStatus("AI No.${q.numberText}", "#FFEDD5", "#C2410C", "AI jawab soal No.${q.numberText}...")
                         }
@@ -1569,7 +1691,7 @@ class MainActivity : AppCompatActivity() {
         } catch (_: Exception) { emptyList() }
     }
 
-    // ==================== SETTINGS DIALOG ====================
+    // ==================== DIALOGS ====================
     private fun showSettingsDialog() {
         val scroll = ScrollView(this)
         val box = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; setPadding(dp(16), dp(16), dp(16), dp(16)) }
@@ -1637,7 +1759,7 @@ class MainActivity : AppCompatActivity() {
         box.addView(swDark); box.addView(swAuto); box.addView(swAlarm); box.addView(swBgm)
 
         box.addView(TextView(this).apply { text = "\nMANAJEMEN NIK (UNLIMITED)"; textSize = 12f; setTypeface(null, Typeface.BOLD); setTextColor(Color.parseColor("#2563EB")) })
-        val etNik = EditText(this).apply { hint = "NIK (misal 17084306)" }
+        val etNik = EditText(this).apply { hint = "NIK (misal 15120022)" }
         val etPw = EditText(this).apply { hint = "Password (opsional)"; inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_PASSWORD }
         val nikBox = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
 
@@ -1685,10 +1807,19 @@ class MainActivity : AppCompatActivity() {
         val tvProg = TextView(this).apply { textSize = 12f; setTextColor(Color.parseColor("#2563EB")); visibility = View.GONE }
         activeMateriStats = tvStats; activeUploadStatus = tvProg
 
+        // Tombol Cek Update Kisi-Kisi dari GitHub (tanpa perlu install APK ulang)
+        val btnCheckUpdate = Button(this).apply {
+            text = "🔄 Cek Update Kisi-Kisi dari GitHub"
+            setTextColor(Color.WHITE)
+            background = gradBg("#16A34A", "#15803D", 10)
+            layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(42)).apply { bottomMargin = dp(8) }
+            setOnClickListener { checkGithubUpdates(manualTrigger = true) }
+        }
+
         val btnRow = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
         val btnUp = Button(this).apply {
             layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
-            text = "+ Upload File (XLSX/CSV/PDF/TXT)"
+            text = "+ Upload dari HP"
             setOnClickListener { filePicker.launch(arrayOf("*/*")) }
         }
         val btnMan = Button(this).apply {
@@ -1699,7 +1830,7 @@ class MainActivity : AppCompatActivity() {
 
         val etSearch = EditText(this).apply { hint = "Cari soal / jawaban..."; setSingleLine(true) }
         val rv = RecyclerView(this).apply {
-            layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(320))
+            layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(290))
             layoutManager = LinearLayoutManager(this@MainActivity)
         }
         val adapter = QaListAdapter(emptyList()) { entry -> db.deleteQaById(entry.id); reloadMateri(etSearch.text.toString()) }
@@ -1713,14 +1844,15 @@ class MainActivity : AppCompatActivity() {
             override fun afterTextChanged(s: Editable?) {}
         })
 
-        box.addView(TextView(this).apply { text = "Database Materi (Unlimited)"; textSize = 17f; setTypeface(null, Typeface.BOLD) })
-        box.addView(tvStats); box.addView(btnRow); box.addView(tvProg); box.addView(etSearch); box.addView(rv)
+        box.addView(TextView(this).apply { text = "Database Materi (Auto-Sync GitHub)"; textSize = 17f; setTypeface(null, Typeface.BOLD) })
+        box.addView(tvStats); box.addView(btnCheckUpdate); box.addView(btnRow); box.addView(tvProg); box.addView(etSearch); box.addView(rv)
 
         AlertDialog.Builder(this)
             .setView(box)
             .setNeutralButton("Hapus Semua") { _, _ ->
                 db.clearAllQa()
                 prefs.importedBuiltInFiles = emptySet()
+                prefs.syncedGithubFiles = emptySet()
                 refreshCounters()
             }
             .setPositiveButton("Tutup", null)
