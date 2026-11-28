@@ -8,6 +8,11 @@ android {
     compileSdk = 34
 
     val buildNum = (project.findProperty("appBuildNum") as String?)?.toIntOrNull() ?: 0
+    val geminiKey = (project.findProperty("geminiApiKey") as String?)?.trim()?.replace("\"", "") ?: ""
+
+    buildFeatures {
+        buildConfig = true
+    }
 
     defaultConfig {
         applicationId = "com.personal.alearning"
@@ -15,6 +20,7 @@ android {
         targetSdk = 34
         versionCode = buildNum.coerceAtLeast(1)
         versionName = "BT-V.2.${buildNum} ULTIMATE"
+        buildConfigField("String", "DEFAULT_GEMINI_KEY", "\"$geminiKey\"")
     }
 
     signingConfigs {
