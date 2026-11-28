@@ -1264,13 +1264,13 @@ class MainActivity : AppCompatActivity() {
             card.addView(top); card.addView(tvQ); card.addView(tvA)
             return VH(card, tvQ, tvA, tvFile, btnDel)
         }
-        override fun onBindViewHolder(h: VH, pos: Int) {
-            val it = items[pos]
-            h.tvFile.text = it.sourceFile
-            h.tvQ.text = it.question
-            h.tvA.text = "✓ ${it.answer}"
-            h.btnDel.setOnClickListener { onDel(it) }
-        }
+       override fun onBindViewHolder(h: VH, pos: Int) {
+    val item = items[pos]
+    h.tvFile.text = item.sourceFile
+    h.tvQ.text = item.question
+    h.tvA.text = "✓ ${item.answer}"
+    h.btnDel.setOnClickListener { onDel(item) }
+}
         override fun getItemCount(): Int = items.size
     }
 }
