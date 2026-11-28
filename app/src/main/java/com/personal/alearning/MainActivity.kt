@@ -675,29 +675,76 @@ object StreamingFileParser {
 // ==================== GEMINI AI HELPER (VERIFIKASI & RISET MENDALAM) ====================
 object GeminiHelper {
     private val client = OkHttpClient.Builder().connectTimeout(20, TimeUnit.SECONDS).readTimeout(35, TimeUnit.SECONDS).build()
-    private val models = listOf("gemini-2.5-flash", "gemini-2.0-flash", "gemini-1.5-flash")
+    private val defaultModels = listOf(
+        "gemini-3.5-flash-lite",
+        "gemini-3.8-flash",
+        "gemini-3.6-flash",
+        "gemini-3.1-flash-lite",
+        "gemini-2.5-flash-lite",
+        "gemini-2.5-flash"
+    )
+    private var cachedWorkingModel: String? = null
 
     data class TestResult(val ok: Boolean, val model: String, val message: String)
     data class AiDecision(val option: ExtractedQuizOption, val verifiedFromMateri: Boolean)
 
+    private fun discoverModels(apiKey: String): List<String> {
+        val found = mutableListOf<String>()
+        try {
+            val req = Request.Builder()
+                .url("https://generativelanguage.googleapis.com/v1beta/models")
+                .addHeader("x-goog-api-key", apiKey)
+                .get()
+                .build()
+            client.newCall(req).execute().use { resp ->
+                if (!resp.isSuccessful) return emptyList()
+                val arr = JSONObject(resp.body?.string() ?: "{}").optJSONArray("models") ?: return emptyList()
+                for (i in 0 until arr.length()) {
+                    val m = arr.optJSONObject(i) ?: continue
+                    val methods = m.optJSONArray("supportedGenerationMethods")?.toString() ?: ""
+                    if (!methods.contains("generateContent")) continue
+                    val rawName = m.optString("name", "").removePrefix("models/")
+                    if (rawName.contains("flash", ignoreCase = true) && !rawName.contains("audio") && !rawName.contains("image") && !rawName.contains("tts")) {
+                        found.add(rawName)
+                    }
+                }
+            }
+        } catch (_: Exception) {}
+        return found
+    }
+
     fun testKey(apiKey: String): TestResult {
-        if (apiKey.isBlank()) return TestResult(false, "", "API Key kosong! Masukkan API Key dari Google AI Studio.")
-        for (model in models) {
+        val cleanKey = apiKey.trim().removeSurrounding("\"").removeSurrounding("'")
+        if (cleanKey.isBlank()) return TestResult(false, "", "API Key kosong! Masukkan API Key dari Google AI Studio.")
+
+        val candidates = (defaultModels + discoverModels(cleanKey)).distinct()
+        var lastError = "Tidak ada respons dari server Google."
+
+        for (model in candidates) {
             val payload = JSONObject().put("contents", JSONArray().put(JSONObject().put("parts", JSONArray().put(JSONObject().put("text", "Jawab OK")))))
             val req = Request.Builder()
-                .url("https://generativelanguage.googleapis.com/v1beta/models/$model:generateContent?key=$apiKey")
+                .url("https://generativelanguage.googleapis.com/v1beta/models/$model:generateContent")
+                .addHeader("x-goog-api-key", cleanKey)
                 .post(payload.toString().toRequestBody("application/json".toMediaType()))
                 .build()
             try {
                 client.newCall(req).execute().use { resp ->
-                    if (resp.isSuccessful) return TestResult(true, model, "AKTIF! Terhubung ke $model")
-                    if (resp.code == 400 || resp.code == 403) return TestResult(false, "", "API Key ditolak (HTTP ${resp.code}). Periksa kembali API Key kamu.")
+                    if (resp.isSuccessful) {
+                        cachedWorkingModel = model
+                        return TestResult(true, model, "AKTIF! Terhubung ke $model")
+                    }
+                    val errBody = resp.body?.string() ?: ""
+                    val errMsg = try { JSONObject(errBody).optJSONObject("error")?.optString("message", "") ?: "" } catch (_: Exception) { "" }
+                    lastError = "HTTP ${resp.code} ($model): ${errMsg.take(120)}"
+                    if (resp.code == 400 || resp.code == 401 || resp.code == 403) {
+                        return TestResult(false, "", "API Key ditolak • $lastError")
+                    }
                 }
             } catch (e: Exception) {
                 return TestResult(false, "", "Gagal koneksi internet: ${e.message}")
             }
         }
-        return TestResult(false, "", "Semua model Gemini tidak merespons. Cek kuota API Key.")
+        return TestResult(false, "", "Gagal semua model • $lastError")
     }
 
     fun verifyOrResearch(
@@ -705,7 +752,8 @@ object GeminiHelper {
         question: ExtractedQuizQuestion,
         materiMatch: TextMatcher.MatchResult?
     ): AiDecision? {
-        if (apiKey.isBlank() || question.options.isEmpty()) return null
+        val cleanKey = apiKey.trim().removeSurrounding("\"").removeSurrounding("'")
+        if (cleanKey.isBlank() || question.options.isEmpty()) return null
         val opts = question.options.mapIndexed { i, o -> "${i + 1}. ${o.labelText}" }.joinToString("\n")
 
         val prompt = if (materiMatch != null) {
@@ -746,14 +794,21 @@ object GeminiHelper {
             put("generationConfig", JSONObject().put("temperature", 0.1).put("maxOutputTokens", 256))
         }
 
-        for (model in models) {
+        val tryOrder = buildList {
+            cachedWorkingModel?.let { add(it) }
+            addAll(defaultModels)
+        }.distinct()
+
+        for (model in tryOrder) {
             val req = Request.Builder()
-                .url("https://generativelanguage.googleapis.com/v1beta/models/$model:generateContent?key=$apiKey")
+                .url("https://generativelanguage.googleapis.com/v1beta/models/$model:generateContent")
+                .addHeader("x-goog-api-key", cleanKey)
                 .post(payload.toString().toRequestBody("application/json".toMediaType()))
                 .build()
             try {
                 client.newCall(req).execute().use { resp ->
                     if (!resp.isSuccessful) return@use
+                    cachedWorkingModel = model
                     val body = resp.body?.string() ?: return@use
                     val txt = JSONObject(body).optJSONArray("candidates")?.optJSONObject(0)?.optJSONObject("content")
                         ?.optJSONArray("parts")?.optJSONObject(0)?.optString("text", "") ?: ""
