@@ -228,7 +228,6 @@ object TextMatcher {
         if (na.isEmpty() || nb.isEmpty()) return 0.0
         if (na == nb) return 1.0
 
-        // Substring match (penting untuk jawaban singkat atau soal terpotong)
         if (na.contains(nb) || nb.contains(na)) {
             val minLen = minOf(na.length, nb.length).toDouble()
             val maxLen = max(na.length, nb.length).toDouble()
@@ -316,13 +315,13 @@ object TextMatcher {
 class DatabaseHelper(context: Context) : SQLiteOpenHelper(context, "alearning_unlimited_v1.db", null, 1) {
 
     override fun onCreate(db: SQLiteDatabase) {
-        db.execSQL("CREATE TABLE qa_entries (id INTEGER PRIMARY KEY AUTOINCREMENT, source_file TEXT NOT NULL, question TEXT NOT NULL, answer TEXT NOT NULL, norm_question TEXT NOT NULL)")
-        db.execSQL("CREATE VIRTUAL TABLE qa_fts USING fts4(content='qa_entries', norm_question, answer)")
-        db.execSQL("CREATE TRIGGER qa_ai AFTER INSERT ON qa_entries BEGIN INSERT INTO qa_fts(docid, norm_question, answer) VALUES (new.id, new.norm_question, new.answer); END;")
-        db.execSQL("CREATE TRIGGER qa_ad AFTER DELETE ON qa_entries BEGIN DELETE FROM qa_fts WHERE docid = old.id; END;")
-        db.execSQL("CREATE TABLE nik_accounts (id INTEGER PRIMARY KEY AUTOINCREMENT, nik TEXT NOT NULL UNIQUE, password TEXT NOT NULL)")
-        db.execSQL("CREATE TABLE quiz_history (id INTEGER PRIMARY KEY AUTOINCREMENT, timestamp INTEGER NOT NULL, question TEXT NOT NULL, selected_answer TEXT NOT NULL, source_type TEXT NOT NULL, confidence INTEGER NOT NULL)")
-        db.execSQL("CREATE INDEX idx_qa_source ON qa_entries(source_file)")
+        db.execSQL("CREATE TABLE IF NOT EXISTS qa_entries (id INTEGER PRIMARY KEY AUTOINCREMENT, source_file TEXT NOT NULL, question TEXT NOT NULL, answer TEXT NOT NULL, norm_question TEXT NOT NULL)")
+        db.execSQL("CREATE VIRTUAL TABLE IF NOT EXISTS qa_fts USING fts4(content='qa_entries', norm_question, answer)")
+        db.execSQL("CREATE TRIGGER IF NOT EXISTS qa_ai AFTER INSERT ON qa_entries BEGIN INSERT INTO qa_fts(docid, norm_question, answer) VALUES (new.id, new.norm_question, new.answer); END;")
+        db.execSQL("CREATE TRIGGER IF NOT EXISTS qa_ad AFTER DELETE ON qa_entries BEGIN DELETE FROM qa_fts WHERE docid = old.id; END;")
+        db.execSQL("CREATE TABLE IF NOT EXISTS nik_accounts (id INTEGER PRIMARY KEY AUTOINCREMENT, nik TEXT NOT NULL UNIQUE, password TEXT NOT NULL)")
+        db.execSQL("CREATE TABLE IF NOT EXISTS quiz_history (id INTEGER PRIMARY KEY AUTOINCREMENT, timestamp INTEGER NOT NULL, question TEXT NOT NULL, selected_answer TEXT NOT NULL, source_type TEXT NOT NULL, confidence INTEGER NOT NULL)")
+        db.execSQL("CREATE INDEX IF NOT EXISTS idx_qa_source ON qa_entries(source_file)")
     }
 
     override fun onUpgrade(db: SQLiteDatabase, oldVersion: Int, newVersion: Int) {}
@@ -424,7 +423,6 @@ class DatabaseHelper(context: Context) : SQLiteOpenHelper(context, "alearning_un
             } catch (_: Exception) {}
         }
 
-        // Kombinasi pasangan kata kunci penting agar tahan terhadap typo/perbedaan 1-2 kata
         if (tokens.size >= 3) runFts(tokens.take(3).joinToString(" AND ") { "$it*" }, 80)
         if (results.size < 20 && tokens.size >= 2) runFts("${tokens[0]}* AND ${tokens[1]}*", 80)
         if (results.size < 20 && tokens.size >= 3) runFts("${tokens[0]}* AND ${tokens[2]}*", 80)
@@ -481,7 +479,7 @@ class DatabaseHelper(context: Context) : SQLiteOpenHelper(context, "alearning_un
     fun clearHistory() { writableDatabase.delete("quiz_history", null, null) }
 }
 
-// ==================== STREAMING FILE PARSER (SMART EXCEL FIX) ====================
+// ==================== STREAMING FILE PARSER ====================
 object StreamingFileParser {
 
     fun getFileName(context: Context, uri: Uri): String {
@@ -550,7 +548,6 @@ object StreamingFileParser {
                 val t = raw.lowercase().trim().replace(Regex("\\s+"), " ")
                 if (t.isEmpty()) continue
                 when {
-                    // Cek kolom pilihan A-E DULU agar "Jawaban A" tidak salah dianggap kunci!
                     t in listOf("a", "a.", "opsi a", "pilihan a", "option a", "jawaban a") -> foundOpts["a"] = idx
                     t in listOf("b", "b.", "opsi b", "pilihan b", "option b", "jawaban b") -> foundOpts["b"] = idx
                     t in listOf("c", "c.", "opsi c", "pilihan c", "option c", "jawaban c") -> foundOpts["c"] = idx
@@ -588,7 +585,6 @@ object StreamingFileParser {
             val start = if (ordered[0].matches(Regex("^\\d+\\.?$")) && ordered.size >= 3) 1 else 0
             val q = ordered[start]
             var a = if (ordered.size >= start + 5) ordered.last() else if (ordered.size > start + 1) ordered[start + 1] else ordered.last()
-            // Jika tanpa header dan kolom terakhir cuma 1 huruf (A/B/C/D), petakan ke kolom opsi di depannya
             val letter = a.lowercase().removeSuffix(".").trim()
             if (letter.length == 1 && letter[0] in 'a'..'e' && ordered.size >= start + 4) {
                 val optPos = start + 1 + (letter[0] - 'a')
@@ -810,7 +806,7 @@ object StreamingFileParser {
     }
 }
 
-// ==================== GEMINI AI HELPER (HANYA DIPAKAI JIKA SOAL TIDAK ADA DI BANK KISI-KISI) ====================
+// ==================== GEMINI AI HELPER ====================
 object GeminiHelper {
     private val client = OkHttpClient.Builder()
         .connectTimeout(8, TimeUnit.SECONDS)
@@ -949,7 +945,7 @@ object GeminiHelper {
     }
 }
 
-// ==================== MOODLE JS (HIJAU = BANK MODUL, KUNING = JAWABAN AI) ====================
+// ==================== MOODLE JS (FIXED AUTO-CLICK + AUTO-NEXT + NO MOUSEDOWN BLOCK) ====================
 object MoodleJs {
     const val BASE = """
         (function() {
@@ -959,9 +955,12 @@ object MoodleJs {
                 st.innerHTML = '* { -webkit-user-select: text !important; user-select: text !important; }';
                 document.head.appendChild(st);
             }
-            ['copy','cut','paste','contextmenu','selectstart','mousedown'].forEach(function(ev) {
-                window.addEventListener(ev, function(e) { e.stopPropagation(); }, true);
-            });
+            if (!window.__alUnlocked) {
+                window.__alUnlocked = true;
+                ['copy','cut','paste','contextmenu','selectstart'].forEach(function(ev) {
+                    window.addEventListener(ev, function(e) { e.stopPropagation(); }, true);
+                });
+            }
             window.open = function(url) { if (url) window.location.href = url; return window; };
             document.querySelectorAll('a[target="_blank"]').forEach(function(a) { a.removeAttribute('target'); });
             var loginBtn = document.querySelector('#loginbtn, button[type="submit"].btn-primary, button[type="submit"]');
@@ -994,8 +993,10 @@ object MoodleJs {
                     if (!inputEl.id) inputEl.id = 'al_opt_' + idx + '_' + optIdx;
                     if (seenIds[inputEl.id]) return;
                     seenIds[inputEl.id] = true;
-                    var row = inputEl.closest('.r0, .r1, .d-flex, div') || inputEl.parentElement;
-                    var labelEl = (row && (row.querySelector('[data-region="answer-label"] .flex-fill') ||
+                    var row = inputEl.closest('.r0, .r1, .d-flex, tr, li, p') || inputEl.parentElement;
+                    var forLabel = document.querySelector('label[for="' + inputEl.id + '"]');
+                    var labelEl = forLabel ||
+                                  (row && (row.querySelector('[data-region="answer-label"] .flex-fill') ||
                                   row.querySelector('[data-region="answer-label"]') ||
                                   row.querySelector('label'))) || row;
                     var lblText = labelEl ? (labelEl.innerText || labelEl.textContent || '').trim() : '';
@@ -1022,13 +1023,15 @@ object MoodleJs {
                 var inp = document.getElementById('$id');
                 if (!inp) return false;
                 try { inp.scrollIntoView({ behavior: 'auto', block: 'center' }); } catch(e) {}
+                if (!inp.checked) {
+                    inp.click();
+                }
                 inp.checked = true;
-                inp.click();
                 inp.dispatchEvent(new Event('input', { bubbles: true }));
                 inp.dispatchEvent(new Event('change', { bubbles: true }));
-                var row = inp.closest('.r0, .r1, .d-flex, div') || inp.parentElement;
+                var row = inp.closest('.r0, .r1, .d-flex, tr, li, p') || inp.parentElement;
                 if (row) {
-                    var lbl = row.querySelector('[data-region="answer-label"], label');
+                    var lbl = document.querySelector('label[for="$id"]') || row.querySelector('[data-region="answer-label"], label');
                     if (lbl && !inp.checked) lbl.click();
                     row.style.display = 'flex';
                     row.style.alignItems = 'center';
@@ -1057,12 +1060,13 @@ object MoodleJs {
             var np = document.querySelector('input[name="nextpage"]');
             if (np && String(np.value).trim() === '-1') return 'LAST_PAGE';
             var nextBtn = document.getElementById('mod_quiz-next-nav') ||
-                          document.querySelector('input[name="next"], button[name="next"], .mod_quiz-next-nav');
+                          document.querySelector('input[name="next"], button[name="next"], .mod_quiz-next-nav, .submitbtns input[type="submit"]:last-of-type, .submitbtns button[type="submit"]:last-of-type');
             if (!nextBtn) return 'LAST_PAGE';
-            var txt = (nextBtn.value || nextBtn.innerText || '').toLowerCase();
+            var txt = (nextBtn.value || nextBtn.innerText || '').toLowerCase().trim();
             if (txt.indexOf('finish') !== -1 || txt.indexOf('selesai') !== -1 || txt.indexOf('akhir') !== -1) {
                 return 'LAST_PAGE';
             }
+            try { nextBtn.scrollIntoView({ behavior: 'auto', block: 'center' }); } catch(e) {}
             nextBtn.click();
             return 'NEXT_CLICKED';
         })();
@@ -1106,6 +1110,7 @@ class MainActivity : AppCompatActivity() {
     private lateinit var tvStatusBadge: TextView
     private lateinit var tvAiPill: TextView
     private lateinit var tvStatusInfo: TextView
+    private lateinit var tvAutoLabel: TextView
     private lateinit var switchAutoQuick: SwitchCompat
     private lateinit var btnMateri: TextView
     private lateinit var btnRiwayat: TextView
@@ -1113,7 +1118,10 @@ class MainActivity : AppCompatActivity() {
     private lateinit var tvFooterVersion: TextView
 
     private var scanJob: Job? = null
+    private var nextPageTriggerJob: Job? = null
     private var isScanning = false
+    private var isCycleRunning = false
+    private var waitingForNextPage = false
     private var currentPageUrl = "https://alfalearning.sat.co.id/"
 
     private var activeMateriAdapter: QaListAdapter? = null
@@ -1153,7 +1161,7 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
-   private fun installPrebuiltDbIfNeeded() {
+    private fun installPrebuiltDbIfNeeded() {
         val dbFile = getDatabasePath("alearning_unlimited_v1.db")
         if (dbFile.exists() && dbFile.length() > 16384L) return
         try {
@@ -1541,14 +1549,26 @@ class MainActivity : AppCompatActivity() {
             setOnClickListener { showSettingsDialog() }
         }
         tvStatusInfo = TextView(this).apply {
-            layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply { marginStart = dp(8); marginEnd = dp(6) }
+            layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply { marginStart = dp(8); marginEnd = dp(4) }
             textSize = 11f; setTypeface(null, Typeface.BOLD); setSingleLine(true); ellipsize = TextUtils.TruncateAt.END
+        }
+        tvAutoLabel = TextView(this).apply {
+            text = "AUTO"
+            textSize = 10f
+            setTypeface(null, Typeface.BOLD)
+            setPadding(dp(2), 0, dp(4), 0)
         }
         switchAutoQuick = SwitchCompat(this).apply {
             isChecked = prefs.autoPilotEnabled
-            setOnCheckedChangeListener { _, checked -> prefs.autoPilotEnabled = checked; refreshCounters() }
+            setOnCheckedChangeListener { _, checked ->
+                prefs.autoPilotEnabled = checked
+                refreshCounters()
+                if (checked && !isScanning && currentPageUrl.contains("/mod/quiz/attempt.php", ignoreCase = true)) {
+                    startScanning()
+                }
+            }
         }
-        statusRow.addView(tvStatusBadge); statusRow.addView(tvAiPill); statusRow.addView(tvStatusInfo); statusRow.addView(switchAutoQuick)
+        statusRow.addView(tvStatusBadge); statusRow.addView(tvAiPill); statusRow.addView(tvStatusInfo); statusRow.addView(tvAutoLabel); statusRow.addView(switchAutoQuick)
         bottomPanel.addView(statusRow)
 
         val btnRow = LinearLayout(this).apply {
@@ -1573,7 +1593,7 @@ class MainActivity : AppCompatActivity() {
             setOnClickListener {
                 when {
                     isScanning -> stopScanning("Dihentikan pengguna", playAlarm = false)
-                    currentPageUrl.contains("/login/") -> showNikPickerDialog()
+                    currentPageUrl.contains("/login/", ignoreCase = true) -> showNikPickerDialog()
                     else -> startScanning()
                 }
             }
@@ -1608,6 +1628,7 @@ class MainActivity : AppCompatActivity() {
         btnRiwayat.background = if (dark) gradBg("#1E293B", "#1E293B", 12, "#475569") else gradBg("#FFFFFF", "#FFFFFF", 12, "#CBD5E1")
         btnRiwayat.setTextColor(txtColor)
         tvStatusInfo.setTextColor(txtColor)
+        tvAutoLabel.setTextColor(txtColor)
         tvFooterVersion.setTextColor(Color.parseColor(if (dark) "#94A3B8" else "#64748B"))
     }
 
@@ -1667,12 +1688,26 @@ class MainActivity : AppCompatActivity() {
 
                 if (isScanning && prefs.autoPilotEnabled) {
                     when {
-                        currentPageUrl.contains("/mod/quiz/attempt.php") -> runQuizScanCycle()
-                        currentPageUrl.contains("/mod/quiz/summary.php") -> {
+                        currentPageUrl.contains("/mod/quiz/summary.php", ignoreCase = true) -> {
+                            waitingForNextPage = false
                             stopScanning("Sudah sampai halaman akhir (Summary)! Silakan cek ulang dan klik Finish sendiri.", playAlarm = true)
                         }
-                        currentPageUrl.contains("/mod/quiz/review.php") || currentPageUrl.contains("/mod/quiz/view.php") -> {
+                        currentPageUrl.contains("/mod/quiz/review.php", ignoreCase = true) ||
+                        currentPageUrl.contains("/mod/quiz/view.php", ignoreCase = true) -> {
+                            waitingForNextPage = false
                             stopScanning("Kuis selesai!", playAlarm = true)
+                        }
+                        currentPageUrl.contains("/mod/quiz/attempt.php", ignoreCase = true) -> {
+                            if (waitingForNextPage || !isCycleRunning) {
+                                waitingForNextPage = false
+                                nextPageTriggerJob?.cancel()
+                                nextPageTriggerJob = lifecycleScope.launch {
+                                    delay(500)
+                                    if (isScanning && !isCycleRunning) {
+                                        runQuizScanCycle()
+                                    }
+                                }
+                            }
                         }
                     }
                 }
@@ -1725,7 +1760,7 @@ class MainActivity : AppCompatActivity() {
 
     private fun updateContextForUrl(url: String) {
         if (isScanning) return
-        if (url.contains("/login/")) {
+        if (url.contains("/login/", ignoreCase = true)) {
             setStatus("LOGIN", "#DBEAFE", "#1D4ED8", "Tekan PILIH NIK untuk login otomatis...")
             btnAction.text = "PILIH NIK"
             btnAction.background = gradBg("#2563EB", "#4F46E5", 12)
@@ -1744,8 +1779,8 @@ class MainActivity : AppCompatActivity() {
             withContext(Dispatchers.Main) {
                 btnMateri.text = "Materi ($qa)"
                 btnRiwayat.text = "Riwayat ($hist)"
-                if (!isScanning && !currentPageUrl.contains("/login/")) {
-                    val mode = if (prefs.autoPilotEnabled) "Auto" else "Manual"
+                if (!isScanning && !currentPageUrl.contains("/login/", ignoreCase = true)) {
+                    val mode = if (prefs.autoPilotEnabled) "Auto ON" else "Manual"
                     setStatus("SIAP", "#DCFCE7", "#15803D", "$qa materi • $mode")
                 }
             }
@@ -1754,6 +1789,8 @@ class MainActivity : AppCompatActivity() {
 
     private fun startScanning() {
         isScanning = true
+        isCycleRunning = false
+        waitingForNextPage = false
         btnAction.text = "STOP"
         btnAction.background = gradBg("#DC2626", "#B91C1C", 12)
         runQuizScanCycle()
@@ -1761,110 +1798,137 @@ class MainActivity : AppCompatActivity() {
 
     private fun stopScanning(reason: String, playAlarm: Boolean) {
         isScanning = false
+        isCycleRunning = false
+        waitingForNextPage = false
         scanJob?.cancel()
-        btnAction.text = if (currentPageUrl.contains("/login/")) "PILIH NIK" else "SCAN"
+        nextPageTriggerJob?.cancel()
+        btnAction.text = if (currentPageUrl.contains("/login/", ignoreCase = true)) "PILIH NIK" else "SCAN"
         btnAction.background = gradBg("#2563EB", "#4F46E5", 12)
         refreshCounters()
         if (playAlarm) triggerFinishAlarm(reason)
         else Toast.makeText(this, reason, Toast.LENGTH_SHORT).show()
     }
 
-    // ==================== 100% PRIORITAS BANK KISI-KISI -> BARU AI JIKA TIDAK ADA ====================
+    // ==================== 100% PRIORITAS BANK KISI-KISI + AUTO-NEXT STABIL ====================
     private fun runQuizScanCycle() {
+        if (!isScanning || isCycleRunning) return
+        isCycleRunning = true
         scanJob?.cancel()
         setStatus("MEMBACA...", "#FEF3C7", "#B45309", "Membaca semua soal di halaman...")
+
         webView.evaluateJavascript(MoodleJs.EXTRACT_Q) { raw ->
-            if (!isScanning) return@evaluateJavascript
+            if (!isScanning) {
+                isCycleRunning = false
+                return@evaluateJavascript
+            }
             val questions = parseQuestions(raw)
             if (questions.isEmpty()) {
-                if (currentPageUrl.contains("/mod/quiz/summary.php")) {
+                isCycleRunning = false
+                if (currentPageUrl.contains("/mod/quiz/summary.php", ignoreCase = true)) {
                     stopScanning("Sudah sampai halaman akhir (Summary)! Silakan klik Finish manual.", playAlarm = true)
                 } else {
-                    stopScanning("Tidak ditemukan soal kuis di halaman ini.", playAlarm = false)
+                    stopScanning("Tidak ditemukan soal kuis di halaman ini. Pastikan halaman kuis sudah terbuka penuh.", playAlarm = false)
                 }
                 return@evaluateJavascript
             }
 
             scanJob = lifecycleScope.launch(Dispatchers.IO) {
-                var answered = 0
-                val useAi = prefs.aiCorrectionEnabled && prefs.geminiApiKey.isNotBlank()
-                var fullDbCache: List<QaEntry>? = null
-
-                for (q in questions) {
-                    if (!isActive || !isScanning) break
-
-                    // TAHAP 1: Cari cepat di Bank Kisi-Kisi via FTS4
-                    withContext(Dispatchers.Main) {
-                        setStatus("BANK MODUL #${q.numberText}", "#DCFCE7", "#15803D", "Mencari di Bank Kisi-Kisi No.${q.numberText}...")
-                    }
-                    val ftsCandidates = db.findTopCandidatesForQuestion(q.questionText)
-                    var materiMatch = TextMatcher.findBestOptionMatch(q, ftsCandidates)
-
-                    // TAHAP 2: Jika FTS belum ketemu skor tinggi (< 78%), lakukan FULL-SCAN menyeluruh ke seluruh Bank Kisi-Kisi!
-                    if (materiMatch == null || materiMatch.confidence < 78) {
-                        if (fullDbCache == null) fullDbCache = db.getAllQaEntries()
-                        val fullMatch = TextMatcher.findBestOptionMatch(q, fullDbCache!!)
-                        if (fullMatch != null && (materiMatch == null || fullMatch.confidence > materiMatch.confidence)) {
-                            materiMatch = fullMatch
-                        }
-                    }
-
-                    var finalOption: ExtractedQuizOption? = null
-                    var finalBadge = ""
-                    var isAiBadge = false
-                    var histType = "BANK MODUL"
-                    var histConf = 0
-
-                    if (materiMatch != null) {
-                        // MUTLAK PRIORITAS BANK KISI-KISI -> HIJAU (tidak boleh ditimpa AI!)
-                        finalOption = materiMatch.option
-                        finalBadge = "✓ ${materiMatch.confidence}% • DITEMUKAN BANK MODUL"
-                        isAiBadge = false
-                        histType = "BANK MODUL"
-                        histConf = materiMatch.confidence
-                    } else if (useAi) {
-                        // TAHAP 3: Benar-benar TIDAK ADA di Bank Kisi-Kisi -> Baru AI yang mengerjakan (KUNING)
+                try {
+                    var answered = 0
+                    val useAi = prefs.aiCorrectionEnabled && prefs.geminiApiKey.isNotBlank()
+                    val dbCount = db.getQaCount()
+                    if (dbCount == 0 && !useAi) {
                         withContext(Dispatchers.Main) {
-                            setStatus("AI #${q.numberText}", "#FEF9C3", "#854D0E", "Tidak ada di kisi-kisi • AI menjawab No.${q.numberText}...")
+                            isCycleRunning = false
+                            stopScanning("Materi masih 0 & AI belum aktif! Klik Materi -> Cek Update GitHub atau masukkan API Key di ⚙.", playAlarm = false)
                         }
-                        val aiOpt = GeminiHelper.researchAnswer(prefs.geminiApiKey, q, prefs.geminiActiveModel)
-                        if (aiOpt != null) {
-                            finalOption = aiOpt
-                            finalBadge = "🤖 JAWABAN AI"
-                            isAiBadge = true
-                            histType = "JAWABAN AI"
-                            histConf = 85
-                        }
+                        return@launch
                     }
 
-                    if (finalOption != null) {
-                        answered++
-                        db.addHistory(QuizHistoryEntry(question = q.questionText, selectedAnswer = finalOption.labelText, sourceType = histType, confidence = histConf))
+                    var fullDbCache: List<QaEntry>? = null
+
+                    for (q in questions) {
+                        if (!isActive || !isScanning) break
+
                         withContext(Dispatchers.Main) {
-                            webView.evaluateJavascript(MoodleJs.clickOpt(finalOption.inputId, finalBadge, isAiBadge), null)
+                            setStatus("BANK MODUL #${q.numberText}", "#DCFCE7", "#15803D", "Cari Bank Kisi-Kisi No.${q.numberText}... ($answered/${questions.size})")
                         }
-                    }
-                    delay(60)
-                }
+                        val ftsCandidates = db.findTopCandidatesForQuestion(q.questionText)
+                        var materiMatch = TextMatcher.findBestOptionMatch(q, ftsCandidates)
 
-                withContext(Dispatchers.Main) {
-                    refreshCounters()
-                    if (!isScanning) return@withContext
-                    if (prefs.autoPilotEnabled) {
-                        setStatus("SELESAI ($answered/${questions.size})", "#DCFCE7", "#15803D", "Lanjut halaman berikutnya...")
-                        delay(200)
-                        if (!isScanning) return@withContext
-                        webView.evaluateJavascript(MoodleJs.CLICK_NEXT_SAFE) { res ->
-                            val cleanRes = res?.replace("\"", "")?.trim() ?: ""
-                            if (cleanRes == "LAST_PAGE") {
-                                stopScanning(
-                                    "Semua soal hingga halaman terakhir sudah selesai diisi otomatis ($answered/${questions.size} di halaman ini).\n\nAuto Pilot berhenti otomatis sebelum Finish agar kamu bisa cek ulang dan klik Finish sendiri.",
-                                    playAlarm = true
-                                )
+                        if (materiMatch == null || materiMatch.confidence < 78) {
+                            if (fullDbCache == null) fullDbCache = db.getAllQaEntries()
+                            val fullMatch = TextMatcher.findBestOptionMatch(q, fullDbCache!!)
+                            if (fullMatch != null && (materiMatch == null || fullMatch.confidence > materiMatch.confidence)) {
+                                materiMatch = fullMatch
                             }
                         }
-                    } else {
-                        stopScanning("Halaman selesai dipindai ($answered/${questions.size} terjawab).", playAlarm = false)
+
+                        var finalOption: ExtractedQuizOption? = null
+                        var finalBadge = ""
+                        var isAiBadge = false
+                        var histType = "BANK MODUL"
+                        var histConf = 0
+
+                        if (materiMatch != null) {
+                            finalOption = materiMatch.option
+                            finalBadge = "✓ ${materiMatch.confidence}% • DITEMUKAN BANK MODUL"
+                            isAiBadge = false
+                            histType = "BANK MODUL"
+                            histConf = materiMatch.confidence
+                        } else if (useAi) {
+                            withContext(Dispatchers.Main) {
+                                setStatus("AI #${q.numberText}", "#FEF9C3", "#854D0E", "AI menjawab No.${q.numberText}...")
+                            }
+                            val aiOpt = GeminiHelper.researchAnswer(prefs.geminiApiKey, q, prefs.geminiActiveModel)
+                            if (aiOpt != null) {
+                                finalOption = aiOpt
+                                finalBadge = "🤖 JAWABAN AI"
+                                isAiBadge = true
+                                histType = "JAWABAN AI"
+                                histConf = 85
+                            }
+                        }
+
+                        if (finalOption != null) {
+                            answered++
+                            db.addHistory(QuizHistoryEntry(question = q.questionText, selectedAnswer = finalOption.labelText, sourceType = histType, confidence = histConf))
+                            withContext(Dispatchers.Main) {
+                                webView.evaluateJavascript(MoodleJs.clickOpt(finalOption.inputId, finalBadge, isAiBadge), null)
+                            }
+                        }
+                        delay(80)
+                    }
+
+                    withContext(Dispatchers.Main) {
+                        isCycleRunning = false
+                        refreshCounters()
+                        if (!isScanning) return@withContext
+                        if (prefs.autoPilotEnabled) {
+                            setStatus("NEXT ($answered/${questions.size})", "#DCFCE7", "#15803D", "Pindah halaman berikutnya...")
+                            delay(350)
+                            if (!isScanning) return@withContext
+                            waitingForNextPage = true
+                            webView.evaluateJavascript(MoodleJs.CLICK_NEXT_SAFE) { res ->
+                                val cleanRes = res?.replace("\"", "")?.trim() ?: ""
+                                if (cleanRes == "LAST_PAGE") {
+                                    waitingForNextPage = false
+                                    stopScanning(
+                                        "Semua soal hingga halaman terakhir sudah selesai diisi otomatis ($answered/${questions.size} di halaman ini).\n\nAuto Pilot berhenti otomatis sebelum Finish agar kamu bisa cek ulang dan klik Finish sendiri.",
+                                        playAlarm = true
+                                    )
+                                }
+                            }
+                        } else {
+                            stopScanning("Halaman selesai dipindai ($answered/${questions.size} terjawab).", playAlarm = false)
+                        }
+                    }
+                } catch (_: CancellationException) {
+                    isCycleRunning = false
+                } catch (e: Exception) {
+                    withContext(Dispatchers.Main) {
+                        isCycleRunning = false
+                        stopScanning("Error saat scan: ${e.message}", playAlarm = false)
                     }
                 }
             }
