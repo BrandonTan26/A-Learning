@@ -247,6 +247,11 @@ def main():
     total_rows = 0
 
     if os.path.isdir(KISI_DIR):
+       imported_files = []
+    seen_pairs = set()
+    total_rows = 0
+
+    if os.path.isdir(KISI_DIR):
         for fname in sorted(os.listdir(KISI_DIR)):
             fpath = os.path.join(KISI_DIR, fname)
             if not os.path.isfile(fpath):
@@ -266,24 +271,36 @@ def main():
                 else:
                     pairs = parse_txt(fpath)
 
-                rows = [(f"[Bawaan] {fname}", q, a, normalize(q)) for q, a in pairs if q and a]
+                rows = []
+                for q, a in pairs:
+                    if not q or not a:
+                        continue
+                    nq = normalize(q)
+                    na = normalize(a)
+                    sig = (nq, na)
+                    if sig in seen_pairs:
+                        continue
+                    seen_pairs.add(sig)
+                    rows.append((f"[Bawaan] {fname}", q, a, nq))
+
                 cur.executemany(
                     "INSERT INTO qa_entries (source_file, question, answer, norm_question) VALUES (?, ?, ?, ?)",
                     rows
                 )
                 imported_files.append(fname)
                 total_rows += len(rows)
-                print(f"[OK] {fname}: {len(rows)} soal")
+                print(f"[OK] {fname}: {len(rows)} soal unik")
             except Exception as e:
                 print(f"[SKIP] {fname}: {e}")
 
     conn.commit()
+    cur.execute("VACUUM")
     conn.close()
 
     with open(MANIFEST_OUT, "w", encoding="utf-8") as mf:
         json.dump(imported_files, mf)
 
-    print(f"TOTAL PREBUILT DB: {total_rows} soal dari {len(imported_files)} file -> {DB_OUT}")
+    print(f"TOTAL PREBUILT DB BERSIH: {total_rows} soal unik dari {len(imported_files)} file -> {DB_OUT}")
 
 if __name__ == "__main__":
     main()
