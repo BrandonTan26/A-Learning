@@ -185,17 +185,35 @@ class BgmManager(private val context: Context) {
     }
 }
 
-// ==================== SMART TEXT MATCHER ====================
+// ==================== SMART TEXT MATCHER (100% PRIORITAS BANK KISI-KISI) ====================
 object TextMatcher {
     private val nonAlphaNum = Regex("[^a-z0-9\\s]")
     private val multiSpace = Regex("\\s+")
     private val optionPrefix = Regex("^(?:[a-e]|\\d{1,2})\\s*[.)\\-:]\\s*", setOf(RegexOption.IGNORE_CASE, RegexOption.MULTILINE))
+
+    val stopWords = setOf(
+        "yang", "dan", "di", "ke", "dari", "untuk", "dengan", "pada", "dalam", "adalah",
+        "itu", "ini", "tidak", "akan", "atau", "sebagai", "berikut", "dibawah", "diatas",
+        "merupakan", "sebuah", "dapat", "harus", "oleh", "karena", "jika", "maka", "agar",
+        "yaitu", "seperti", "antara", "tersebut", "secara", "semua", "setiap", "suatu",
+        "telah", "bisa", "saat", "bila", "namun", "tetapi", "ketika", "tentang", "apa",
+        "apakah", "manakah", "bagaimana", "berapakah", "siapakah", "dimanakah", "mana",
+        "termasuk", "kecuali", "bawah", "atas", "soal", "pertanyaan"
+    )
 
     fun normalize(text: String): String =
         text.lowercase().replace('\n', ' ').replace('\r', ' ').replace(nonAlphaNum, " ").replace(multiSpace, " ").trim()
 
     fun stripOptionPrefix(text: String): String =
         text.trim().replace(optionPrefix, "").trim()
+
+    fun tokenize(normText: String, removeStopWords: Boolean = false): Set<String> {
+        if (normText.isBlank()) return emptySet()
+        return normText.split(" ").filter { tok ->
+            val okLen = tok.length >= 2 || tok.all { it.isDigit() }
+            okLen && (!removeStopWords || tok !in stopWords)
+        }.toSet()
+    }
 
     private fun bigrams(s: String): Set<String> {
         if (s.length < 2) return setOf(s)
@@ -204,25 +222,29 @@ object TextMatcher {
         return out
     }
 
-    fun similarity(a: String, b: String): Double {
+    fun similarity(a: String, b: String, ignoreStopWords: Boolean = false): Double {
         val na = normalize(a)
         val nb = normalize(b)
         if (na.isEmpty() || nb.isEmpty()) return 0.0
         if (na == nb) return 1.0
 
+        // Substring match (penting untuk jawaban singkat atau soal terpotong)
         if (na.contains(nb) || nb.contains(na)) {
             val minLen = minOf(na.length, nb.length).toDouble()
             val maxLen = max(na.length, nb.length).toDouble()
             val ratio = minLen / maxLen
-            if (minLen >= 5.0 && ratio >= 0.40) return (0.86 + (ratio * 0.13)).coerceAtMost(0.99)
+            if (minLen >= 3.0 && ratio >= 0.35) return (0.86 + (ratio * 0.13)).coerceAtMost(0.99)
+            if (minLen >= 4.0) return (0.74 + (ratio * 0.18)).coerceAtMost(0.92)
         }
 
-        val setA = na.split(" ").filter { it.length >= 2 }.toSet()
-        val setB = nb.split(" ").filter { it.length >= 2 }.toSet()
+        val setA = tokenize(na, ignoreStopWords)
+        val setB = tokenize(nb, ignoreStopWords)
         val wordScore = if (setA.isNotEmpty() && setB.isNotEmpty()) {
             val inter = setA.intersect(setB).size.toDouble()
             val union = setA.union(setB).size.toDouble()
-            (inter / union) * 0.50 + (inter / minOf(setA.size, setB.size).toDouble()) * 0.50
+            val jaccard = inter / union
+            val containment = inter / minOf(setA.size, setB.size).toDouble()
+            (jaccard * 0.45) + (containment * 0.55)
         } else 0.0
 
         val bgA = bigrams(na)
@@ -230,7 +252,7 @@ object TextMatcher {
         val bgInter = bgA.intersect(bgB).size.toDouble()
         val dice = (2.0 * bgInter) / (bgA.size + bgB.size).toDouble()
 
-        return (wordScore * 0.65) + (dice * 0.35)
+        return (wordScore * 0.70) + (dice * 0.30)
     }
 
     data class MatchResult(
@@ -245,33 +267,48 @@ object TextMatcher {
         var best: MatchResult? = null
         var bestScore = 0.0
 
+        val qNorm = normalize(question.questionText)
+        val cleanOpts = question.options.map { it to stripOptionPrefix(it.labelText) }
+
         for (c in candidates) {
-            val qScore = similarity(question.questionText, c.question)
-            if (qScore < 0.38) continue
+            val qScore = similarity(qNorm, c.normQuestion, ignoreStopWords = true)
+            if (qScore < 0.35) continue
 
             val cleanAns = stripOptionPrefix(c.answer)
             if (cleanAns.isEmpty()) continue
 
-            for (opt in question.options) {
-                val cleanOpt = stripOptionPrefix(opt.labelText)
-                val aScore = similarity(cleanOpt, cleanAns)
-                val minAnsThresh = if (qScore >= 0.75) 0.35 else 0.48
-                if (aScore < minAnsThresh) continue
-
-                val combined = (qScore * 0.52) + (aScore * 0.48)
-                if (combined > bestScore) {
-                    bestScore = combined
-                    best = MatchResult(
-                        option = opt,
-                        confidence = (combined * 100).toInt().coerceIn(0, 100),
-                        questionScore = (qScore * 100).toInt().coerceIn(0, 100),
-                        answerScore = (aScore * 100).toInt().coerceIn(0, 100),
-                        matchedEntry = c
-                    )
+            var bestOptForEntry: ExtractedQuizOption? = null
+            var bestOptScore = 0.0
+            for ((opt, cleanOpt) in cleanOpts) {
+                val aScore = similarity(cleanOpt, cleanAns, ignoreStopWords = false)
+                if (aScore > bestOptScore) {
+                    bestOptScore = aScore
+                    bestOptForEntry = opt
                 }
             }
+
+            if (bestOptForEntry == null) continue
+
+            val minAnsThresh = when {
+                qScore >= 0.80 -> 0.25
+                qScore >= 0.65 -> 0.32
+                else -> 0.45
+            }
+            if (bestOptScore < minAnsThresh) continue
+
+            val combined = (qScore * 0.58) + (bestOptScore * 0.42)
+            if (combined > bestScore) {
+                bestScore = combined
+                best = MatchResult(
+                    option = bestOptForEntry,
+                    confidence = (combined * 100).toInt().coerceIn(0, 100),
+                    questionScore = (qScore * 100).toInt().coerceIn(0, 100),
+                    answerScore = (bestOptScore * 100).toInt().coerceIn(0, 100),
+                    matchedEntry = c
+                )
+            }
         }
-        return if (bestScore >= 0.52) best else null
+        return if (best != null && (bestScore >= 0.48 || (best.questionScore >= 72 && best.answerScore >= 25))) best else null
     }
 }
 
@@ -362,7 +399,12 @@ class DatabaseHelper(context: Context) : SQLiteOpenHelper(context, "alearning_un
 
     fun findTopCandidatesForQuestion(questionText: String): List<QaEntry> {
         val norm = TextMatcher.normalize(questionText)
-        val tokens = norm.split(" ").filter { it.length >= 3 }.distinct().sortedByDescending { it.length }
+        val contentTokens = norm.split(" ")
+            .filter { it.length >= 3 && it !in TextMatcher.stopWords }
+            .distinct()
+            .sortedByDescending { it.length }
+        val fallbackTokens = norm.split(" ").filter { it.length >= 3 }.distinct().sortedByDescending { it.length }
+        val tokens = if (contentTokens.size >= 2) contentTokens else fallbackTokens
         if (tokens.isEmpty()) return emptyList()
 
         val seenIds = HashSet<Long>()
@@ -382,21 +424,24 @@ class DatabaseHelper(context: Context) : SQLiteOpenHelper(context, "alearning_un
             } catch (_: Exception) {}
         }
 
-        if (tokens.size >= 3) runFts(tokens.take(3).joinToString(" AND ") { "$it*" }, 60)
-        if (results.size < 25 && tokens.size >= 2) runFts(tokens.take(2).joinToString(" AND ") { "$it*" }, 100)
-        if (results.size < 80) runFts(tokens.take(8).joinToString(" OR ") { "$it*" }, 220)
-        if (results.isEmpty()) {
-            readableDatabase.rawQuery(
-                "SELECT id, source_file, question, answer, norm_question FROM qa_entries WHERE norm_question LIKE ? LIMIT 150",
-                arrayOf("%${tokens.first()}%")
-            ).use { c ->
-                while (c.moveToNext()) {
-                    val id = c.getLong(0)
-                    if (seenIds.add(id)) results.add(QaEntry(id, c.getString(1), c.getString(2), c.getString(3), c.getString(4)))
-                }
+        // Kombinasi pasangan kata kunci penting agar tahan terhadap typo/perbedaan 1-2 kata
+        if (tokens.size >= 3) runFts(tokens.take(3).joinToString(" AND ") { "$it*" }, 80)
+        if (results.size < 20 && tokens.size >= 2) runFts("${tokens[0]}* AND ${tokens[1]}*", 80)
+        if (results.size < 20 && tokens.size >= 3) runFts("${tokens[0]}* AND ${tokens[2]}*", 80)
+        if (results.size < 20 && tokens.size >= 3) runFts("${tokens[1]}* AND ${tokens[2]}*", 80)
+        if (results.size < 20 && tokens.size >= 4) runFts("${tokens[2]}* AND ${tokens[3]}*", 80)
+        if (results.size < 60) runFts(tokens.take(6).joinToString(" OR ") { "$it*" }, 150)
+        return results
+    }
+
+    fun getAllQaEntries(): List<QaEntry> {
+        val list = ArrayList<QaEntry>()
+        readableDatabase.rawQuery("SELECT id, source_file, question, answer, norm_question FROM qa_entries", null).use { c ->
+            while (c.moveToNext()) {
+                list.add(QaEntry(c.getLong(0), c.getString(1), c.getString(2), c.getString(3), c.getString(4)))
             }
         }
-        return results
+        return list
     }
 
     fun upsertNik(nik: String, password: String) {
@@ -436,7 +481,7 @@ class DatabaseHelper(context: Context) : SQLiteOpenHelper(context, "alearning_un
     fun clearHistory() { writableDatabase.delete("quiz_history", null, null) }
 }
 
-// ==================== STREAMING FILE PARSER ====================
+// ==================== STREAMING FILE PARSER (SMART EXCEL FIX) ====================
 object StreamingFileParser {
 
     fun getFileName(context: Context, uri: Uri): String {
@@ -498,22 +543,27 @@ object StreamingFileParser {
         fun detectHeader(row: Map<Int, String>): Boolean {
             var foundQ = -1
             var foundA = -1
+            var foundStrictKey = -1
             val foundOpts = mutableMapOf<String, Int>()
+
             for ((idx, raw) in row) {
-                val t = raw.lowercase().trim()
+                val t = raw.lowercase().trim().replace(Regex("\\s+"), " ")
                 if (t.isEmpty()) continue
                 when {
+                    // Cek kolom pilihan A-E DULU agar "Jawaban A" tidak salah dianggap kunci!
+                    t in listOf("a", "a.", "opsi a", "pilihan a", "option a", "jawaban a") -> foundOpts["a"] = idx
+                    t in listOf("b", "b.", "opsi b", "pilihan b", "option b", "jawaban b") -> foundOpts["b"] = idx
+                    t in listOf("c", "c.", "opsi c", "pilihan c", "option c", "jawaban c") -> foundOpts["c"] = idx
+                    t in listOf("d", "d.", "opsi d", "pilihan d", "option d", "jawaban d") -> foundOpts["d"] = idx
+                    t in listOf("e", "e.", "opsi e", "pilihan e", "option e", "jawaban e") -> foundOpts["e"] = idx
+                    t.contains("kunci") || t == "jawaban benar" || t == "correct answer" -> foundStrictKey = idx
+                    t == "jawaban" || t == "answer" || t == "jwb" || t.contains("jawaban") -> if (foundA == -1) foundA = idx
                     t == "soal" || t == "pertanyaan" || t == "question" || t.contains("pertanyaan") || t.contains("soal") -> if (foundQ == -1) foundQ = idx
-                    t == "jawaban" || t == "kunci" || t == "answer" || t.contains("jawaban") || t.contains("kunci") -> if (foundA == -1) foundA = idx
-                    t in listOf("a", "opsi a", "pilihan a", "option a") -> foundOpts["a"] = idx
-                    t in listOf("b", "opsi b", "pilihan b", "option b") -> foundOpts["b"] = idx
-                    t in listOf("c", "opsi c", "pilihan c", "option c") -> foundOpts["c"] = idx
-                    t in listOf("d", "opsi d", "pilihan d", "option d") -> foundOpts["d"] = idx
-                    t in listOf("e", "opsi e", "pilihan e", "option e") -> foundOpts["e"] = idx
                 }
             }
-            if (foundQ != -1 && foundA != -1) {
-                qIdx = foundQ; aIdx = foundA; optIdx.clear(); optIdx.putAll(foundOpts)
+            val finalA = if (foundStrictKey != -1) foundStrictKey else foundA
+            if (foundQ != -1 && finalA != -1) {
+                qIdx = foundQ; aIdx = finalA; optIdx.clear(); optIdx.putAll(foundOpts)
                 return true
             }
             return false
@@ -537,7 +587,13 @@ object StreamingFileParser {
                 ordered[1].lowercase() in listOf("soal", "pertanyaan", "jawaban", "kunci")) return null
             val start = if (ordered[0].matches(Regex("^\\d+\\.?$")) && ordered.size >= 3) 1 else 0
             val q = ordered[start]
-            val a = if (ordered.size > start + 1) ordered[start + 1] else ordered.last()
+            var a = if (ordered.size >= start + 5) ordered.last() else if (ordered.size > start + 1) ordered[start + 1] else ordered.last()
+            // Jika tanpa header dan kolom terakhir cuma 1 huruf (A/B/C/D), petakan ke kolom opsi di depannya
+            val letter = a.lowercase().removeSuffix(".").trim()
+            if (letter.length == 1 && letter[0] in 'a'..'e' && ordered.size >= start + 4) {
+                val optPos = start + 1 + (letter[0] - 'a')
+                if (optPos < ordered.size - 1) a = ordered[optPos]
+            }
             return if (q.length >= 6 && a.isNotBlank() && q != a) Pair(q, a) else null
         }
     }
@@ -754,11 +810,11 @@ object StreamingFileParser {
     }
 }
 
-// ==================== GEMINI AI HELPER ====================
+// ==================== GEMINI AI HELPER (HANYA DIPAKAI JIKA SOAL TIDAK ADA DI BANK KISI-KISI) ====================
 object GeminiHelper {
     private val client = OkHttpClient.Builder()
-        .connectTimeout(7, TimeUnit.SECONDS)
-        .readTimeout(10, TimeUnit.SECONDS)
+        .connectTimeout(8, TimeUnit.SECONDS)
+        .readTimeout(15, TimeUnit.SECONDS)
         .build()
 
     private val defaultModels = listOf(
@@ -770,7 +826,6 @@ object GeminiHelper {
     private var cachedWorkingModel: String? = null
 
     data class TestResult(val ok: Boolean, val model: String, val message: String)
-    data class AiDecision(val option: ExtractedQuizOption, val verifiedFromMateri: Boolean)
 
     private fun discoverModels(apiKey: String): List<String> {
         val found = mutableListOf<String>()
@@ -831,12 +886,11 @@ object GeminiHelper {
         return TestResult(false, "", "Gagal semua model • $lastError")
     }
 
-    fun verifyOrResearch(
+    fun researchAnswer(
         apiKey: String,
         question: ExtractedQuizQuestion,
-        materiMatch: TextMatcher.MatchResult?,
         preferredModel: String = ""
-    ): AiDecision? {
+    ): ExtractedQuizOption? {
         val cleanKey = apiKey.trim().removeSurrounding("\"").removeSurrounding("'")
         if (cleanKey.isBlank() || question.options.isEmpty()) return null
         if (cachedWorkingModel.isNullOrBlank() && preferredModel.isNotBlank()) {
@@ -844,32 +898,22 @@ object GeminiHelper {
         }
 
         val opts = question.options.mapIndexed { i, o -> "${i + 1}. ${o.labelText}" }.joinToString("\n")
-        val prompt = if (materiMatch != null) {
-            """
-            Verifikator ujian ritel Alfamart/Moodle.
-            Kandidat materi (${materiMatch.confidence}%): ${materiMatch.matchedEntry.answer}
-            Jika jawaban materi tepat pilih nomornya, jika salah pilih nomor opsi paling benar.
-            Balas HANYA: JAWABAN: <angka>
+        val prompt = """
+            Kamu adalah trainer senior & ahli ujian Functional Test Alfamart (PT Sumber Alfaria Trijaya Tbk), SOP operasional toko, transaksi POS/void/retur, manajemen aset, FEFO/FIFO, dan SMK3/K3.
+            Perhatikan kata kunci penting seperti "kecuali", "yang benar", "yang salah", atau angka/batas waktu SOP.
+            Bandingkan seluruh pilihan ganda dengan teliti sebelum menentukan SATU jawaban paling akurat.
+            Di baris paling akhir, wajib tulis persis: JAWABAN: <angka>
 
-            Soal: ${question.questionText}
-            Opsi:
-            $opts
-            """.trimIndent()
-        } else {
-            """
-            Ahli SOP operasional ritel Alfamart, K3/SMK3, manajemen aset, dan Moodle.
-            Pilih SATU nomor jawaban paling tepat.
-            Balas HANYA: JAWABAN: <angka>
+            Pertanyaan:
+            ${question.questionText}
 
-            Soal: ${question.questionText}
-            Opsi:
+            Pilihan Ganda:
             $opts
-            """.trimIndent()
-        }
+        """.trimIndent()
 
         val payload = JSONObject().apply {
             put("contents", JSONArray().put(JSONObject().put("parts", JSONArray().put(JSONObject().put("text", prompt)))))
-            put("generationConfig", JSONObject().put("temperature", 0.1).put("maxOutputTokens", 24))
+            put("generationConfig", JSONObject().put("temperature", 0.0).put("maxOutputTokens", 128))
         }
 
         val tryOrder = buildList {
@@ -897,11 +941,7 @@ object GeminiHelper {
                     val explicit = Regex("JAWABAN\\s*:\\s*(\\d+)", RegexOption.IGNORE_CASE).find(txt)?.groupValues?.get(1)?.toIntOrNull()
                     val num = explicit ?: Regex("\\d+").findAll(txt).lastOrNull()?.value?.toIntOrNull() ?: return@use
                     val idx = num - 1
-                    if (idx in question.options.indices) {
-                        val picked = question.options[idx]
-                        val sameAsMateri = materiMatch != null && picked.inputId == materiMatch.option.inputId
-                        return AiDecision(picked, sameAsMateri)
-                    }
+                    if (idx in question.options.indices) return question.options[idx]
                 }
             } catch (_: Exception) {}
         }
@@ -1517,7 +1557,6 @@ class MainActivity : AppCompatActivity() {
         btnRow.addView(btnMateri); btnRow.addView(btnRiwayat); btnRow.addView(btnAction)
         bottomPanel.addView(btnRow)
 
-        // FOOTER VERSI OTOMATIS (TAP UNTUK CEK UPDATE APLIKASI)
         tvFooterVersion = TextView(this).apply {
             layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply { topMargin = dp(6) }
             gravity = Gravity.CENTER
@@ -1706,7 +1745,7 @@ class MainActivity : AppCompatActivity() {
         else Toast.makeText(this, reason, Toast.LENGTH_SHORT).show()
     }
 
-    // ==================== TURBO SMART SCAN (HIJAU = BANK MODUL, KUNING = JAWABAN AI) ====================
+    // ==================== 100% PRIORITAS BANK KISI-KISI -> BARU AI JIKA TIDAK ADA ====================
     private fun runQuizScanCycle() {
         scanJob?.cancel()
         setStatus("MEMBACA...", "#FEF3C7", "#B45309", "Membaca semua soal di halaman...")
@@ -1725,75 +1764,52 @@ class MainActivity : AppCompatActivity() {
             scanJob = lifecycleScope.launch(Dispatchers.IO) {
                 var answered = 0
                 val useAi = prefs.aiCorrectionEnabled && prefs.geminiApiKey.isNotBlank()
+                var fullDbCache: List<QaEntry>? = null
 
                 for (q in questions) {
                     if (!isActive || !isScanning) break
 
+                    // TAHAP 1: Cari cepat di Bank Kisi-Kisi via FTS4
                     withContext(Dispatchers.Main) {
-                        setStatus("MODUL No.${q.numberText}", "#DCFCE7", "#15803D", "Cek bank modul No.${q.numberText}... ($answered/${questions.size})")
+                        setStatus("BANK MODUL #${q.numberText}", "#DCFCE7", "#15803D", "Mencari di Bank Kisi-Kisi No.${q.numberText}...")
                     }
-                    val candidates = db.findTopCandidatesForQuestion(q.questionText)
-                    val materiMatch = TextMatcher.findBestOptionMatch(q, candidates)
+                    val ftsCandidates = db.findTopCandidatesForQuestion(q.questionText)
+                    var materiMatch = TextMatcher.findBestOptionMatch(q, ftsCandidates)
+
+                    // TAHAP 2: Jika FTS belum ketemu skor tinggi (< 78%), lakukan FULL-SCAN menyeluruh ke seluruh Bank Kisi-Kisi!
+                    if (materiMatch == null || materiMatch.confidence < 78) {
+                        if (fullDbCache == null) fullDbCache = db.getAllQaEntries()
+                        val fullMatch = TextMatcher.findBestOptionMatch(q, fullDbCache!!)
+                        if (fullMatch != null && (materiMatch == null || fullMatch.confidence > materiMatch.confidence)) {
+                            materiMatch = fullMatch
+                        }
+                    }
 
                     var finalOption: ExtractedQuizOption? = null
                     var finalBadge = ""
                     var isAiBadge = false
                     var histType = "BANK MODUL"
-                    var histConf = materiMatch?.confidence ?: 0
+                    var histConf = 0
 
-                    // 1. DITEMUKAN KUAT DI BANK MODUL -> HIJAU (Instan)
-                    if (materiMatch != null && (materiMatch.confidence >= 80 || (materiMatch.questionScore >= 72 && materiMatch.answerScore >= 75))) {
+                    if (materiMatch != null) {
+                        // MUTLAK PRIORITAS BANK KISI-KISI -> HIJAU (tidak boleh ditimpa AI!)
                         finalOption = materiMatch.option
                         finalBadge = "✓ ${materiMatch.confidence}% • DITEMUKAN BANK MODUL"
                         isAiBadge = false
                         histType = "BANK MODUL"
                         histConf = materiMatch.confidence
-                    } else if (materiMatch != null) {
-                        // 2. DITEMUKAN DI BANK MODUL (52-79%) -> Verifikasi AI dulu
-                        if (useAi) {
-                            withContext(Dispatchers.Main) {
-                                setStatus("VERIF No.${q.numberText}", "#FEF9C3", "#854D0E", "Verifikasi modul (${materiMatch.confidence}%)...")
-                            }
-                            val decision = GeminiHelper.verifyOrResearch(prefs.geminiApiKey, q, materiMatch, prefs.geminiActiveModel)
-                            if (decision != null) {
-                                finalOption = decision.option
-                                if (decision.verifiedFromMateri) {
-                                    // Cocok dengan Bank Modul -> HIJAU
-                                    finalBadge = "✓ ${materiMatch.confidence}% • DITEMUKAN BANK MODUL"
-                                    isAiBadge = false
-                                    histType = "BANK MODUL"
-                                    histConf = materiMatch.confidence
-                                } else {
-                                    // AI mengoreksi karena tidak cocok -> KUNING
-                                    finalBadge = "🤖 JAWABAN AI"
-                                    isAiBadge = true
-                                    histType = "JAWABAN AI"
-                                    histConf = 90
-                                }
-                            } else {
-                                finalOption = materiMatch.option
-                                finalBadge = "✓ ${materiMatch.confidence}% • DITEMUKAN BANK MODUL"
-                                isAiBadge = false
-                                histType = "BANK MODUL"
-                            }
-                        } else {
-                            finalOption = materiMatch.option
-                            finalBadge = "✓ ${materiMatch.confidence}% • DITEMUKAN BANK MODUL"
-                            isAiBadge = false
-                            histType = "BANK MODUL"
-                        }
                     } else if (useAi) {
-                        // 3. TIDAK ADA DI KISI-KISI DATABASE -> KUNING (JAWABAN AI)
+                        // TAHAP 3: Benar-benar TIDAK ADA di Bank Kisi-Kisi -> Baru AI yang mengerjakan (KUNING)
                         withContext(Dispatchers.Main) {
-                            setStatus("AI No.${q.numberText}", "#FEF9C3", "#854D0E", "Jawaban AI No.${q.numberText}...")
+                            setStatus("AI #${q.numberText}", "#FEF9C3", "#854D0E", "Tidak ada di kisi-kisi • AI menjawab No.${q.numberText}...")
                         }
-                        val decision = GeminiHelper.verifyOrResearch(prefs.geminiApiKey, q, null, prefs.geminiActiveModel)
-                        if (decision != null) {
-                            finalOption = decision.option
+                        val aiOpt = GeminiHelper.researchAnswer(prefs.geminiApiKey, q, prefs.geminiActiveModel)
+                        if (aiOpt != null) {
+                            finalOption = aiOpt
                             finalBadge = "🤖 JAWABAN AI"
                             isAiBadge = true
                             histType = "JAWABAN AI"
-                            histConf = 90
+                            histConf = 85
                         }
                     }
 
@@ -1856,7 +1872,6 @@ class MainActivity : AppCompatActivity() {
 
         box.addView(TextView(this).apply { text = "Pengaturan • ${getAppVersionName()}"; textSize = 17f; setTypeface(null, Typeface.BOLD) })
 
-        // ===== KARTU CEK UPDATE APLIKASI =====
         val updateCard = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             setPadding(dp(12), dp(12), dp(12), dp(12))
@@ -1866,7 +1881,7 @@ class MainActivity : AppCompatActivity() {
         val tvUpdateStatus = TextView(this).apply {
             textSize = 12f; setTypeface(null, Typeface.BOLD)
             setTextColor(Color.parseColor("#166534"))
-            text = "📦 Versi terpasang: ${getAppVersionName()}\nKlik 'Cek Update Aplikasi' untuk mengecek versi baru di GitHub."
+            text = "📦 Versi terpasang: ${getAppVersionName()}\nKlik 'Cek Update' untuk mengecek versi baru di GitHub."
         }
         val updateBtnRow = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
@@ -1882,9 +1897,7 @@ class MainActivity : AppCompatActivity() {
             setOnClickListener {
                 val rel = latestFoundRelease ?: return@setOnClickListener
                 isEnabled = false
-                downloadAndInstallApk(rel) { status ->
-                    tvUpdateStatus.text = status
-                }
+                downloadAndInstallApk(rel) { status -> tvUpdateStatus.text = status }
             }
         }
         val btnCheckApp = Button(this).apply {
@@ -1910,7 +1923,7 @@ class MainActivity : AppCompatActivity() {
                             tvUpdateStatus.text = "ℹ️ Belum ada rilis update di GitHub atau koneksi terputus."
                         } else if (rel.buildNumber > currentCode) {
                             latestFoundRelease = rel
-                            tvUpdateStatus.text = "🎉 UPDATE TERSEDIA: ${rel.versionTitle}!\nKlik tombol 'Update Aplikasi' di samping untuk langsung update."
+                            tvUpdateStatus.text = "🎉 UPDATE TERSEDIA: ${rel.versionTitle}!\nKlik tombol 'Update Aplikasi' di samping."
                             btnDoUpdate.isEnabled = true
                             btnDoUpdate.setTextColor(Color.WHITE)
                             btnDoUpdate.background = gradBg("#2563EB", "#4F46E5", 10)
@@ -1929,7 +1942,6 @@ class MainActivity : AppCompatActivity() {
         updateCard.addView(tvUpdateStatus); updateCard.addView(updateBtnRow)
         box.addView(updateCard)
 
-        // ===== KARTU GEMINI AI =====
         val aiCard = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             setPadding(dp(12), dp(12), dp(12), dp(12))
@@ -1943,7 +1955,7 @@ class MainActivity : AppCompatActivity() {
             else "❌ STATUS GEMINI: BELUM AKTIF (masukkan API Key)"
             setTextColor(Color.parseColor(if (prefs.geminiVerified) "#15803D" else "#1E3A8A"))
         }
-        val swAi = SwitchCompat(this).apply { text = "Aktifkan AI Verifikasi & Riset (Gemini)"; isChecked = prefs.aiCorrectionEnabled }
+        val swAi = SwitchCompat(this).apply { text = "AI Cadangan (Hanya jika tidak ada di Kisi-Kisi)"; isChecked = prefs.aiCorrectionEnabled }
         val etKey = EditText(this).apply {
             hint = "Tempel Gemini API Key (AQ... / AIza...)"
             setText(prefs.geminiApiKey)
